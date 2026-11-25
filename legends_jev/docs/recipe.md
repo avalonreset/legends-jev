@@ -29,6 +29,10 @@ captures screens or executes actions.
    into TypeSafe's `280..1568` px range and mapped back to original pixel coordinates.
 4. For storefront and logo verification against a Google Business Profile title
    (used by `legends-geogrid`), run `signage --title ... --suspect-term ... --image label=path`.
+   The core brand is derived by removing whole suspect phrases from the title. When
+   the title is entirely suspect wording, or the derived brand looks wrong, pass
+   `--core-brand "<brand on the sign>"`; the receipt records `core_brand_source`.
+   Logo-only marks without readable lettering abstain to operator review.
 5. Run without `--execute` first to preview the structured request offline.
    Provision `TYPESAFE_API_KEY` via the environment or pass an explicit
    `--api-key-file <path>` (symlinks refused). An existing authorized task may
@@ -55,10 +59,11 @@ No account-wide budget enforcement is claimed.
   `readability_score` (`score` 0..2), `text_matches` (per-string `present_noul`),
   `locations` (visibility-gated `box` + original-image `pixel_box`), and optional
   `choice`.
-- **`signage`** (`legends-jev/signage-receipt-v1`): Returns `verdict`
-  (`supports_full_title`, `omits_suspect_terms`, `obstructed_or_no_sign`),
-  `best_image`, `sign_visible`, `suspect_terms_shown`, `sign_box`, and
-  `sign_pixel_box`.
+- **`signage`** (`legends-jev/signage-receipt-v2`): Returns `verdict`
+  (`supports_full_title`, `omits_suspect_terms`, `different_business`,
+  `obstructed_or_no_sign`), `verdict_confidence`, `best_image`, `sign_visible`,
+  `core_brand_shown`, `suspect_terms_shown`, `core_brand`, `core_brand_source`,
+  `sign_box`, and `sign_pixel_box`. Every v1 field is still present.
 
 ## EDR and Security Guardrails
 

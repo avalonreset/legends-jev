@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 - 2026-11-23
+
+- Behavior fix for `signage`: a readable storefront showing a different business no longer passes as `omits_suspect_terms`. The request now carries the core brand in `state.core_brand`, asks a new `core_brand_shown` question, and adds a fourth verdict, `different_business`. The receipt schema moves to `legends-jev/signage-receipt-v2`. It keeps every v1 field and adds `verdict_confidence`, `core_brand_shown`, `core_brand`, and `core_brand_source`.
+- Add `derive_core_brand()` to strip whole suspect phrases from a stuffed title. It removes the longest phrase first and never cuts inside a longer word. It refuses with an instruction to pass `--core-brand` when no defensible brand remains. `signage --core-brand` and `signage_request(..., core_brand=...)` / `inspect_signage(..., core_brand=...)` override it, recorded as `core_brand_source: explicit`. Three-argument calls keep working and derive the brand.
+- Frozen signage v2 gate (`is_confident_signage()`, SPEC-V2-FROZEN-20261123, from the v2 mismatch evaluation receipts). Verdict confidence must be at least 0.80.
+  - `supports_full_title` needs sign, core brand and suspect terms each at least 0.70.
+  - `omits_suspect_terms` needs sign and core brand at least 0.70 and suspect terms at most 0.25, tightened from 0.35.
+  - `different_business` needs sign at least 0.70 and core brand at most 0.25.
+  - `obstructed_or_no_sign` needs sign at most 0.35.
+  - Logo-only marks without readable lettering abstain to operator review. The paired street-view questions are unchanged.
+- Compatibility: `decide`, `direct`, `preview`, `readiness`, `ocr`, `models`, and `benchmark` keep their schemas, rubrics, thresholds and output shapes. Pillow stays the only dependency.
+
 ## 0.2.7 - 2026-12-02
 
 - Ship canonical `cto-legends.com` homepage/documentation URLs, sync vendored `cto-legends` router skill pin (`ff90a8bd2348`), and standardize release artifact checksums.

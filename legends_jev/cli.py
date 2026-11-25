@@ -157,9 +157,17 @@ def main(argv=None):
     ocr.add_argument("--output")
     ocr.add_argument("--overwrite", action="store_true", help="Overwrite existing --output file if present")
 
-    sig = sub.add_parser("signage", help="Optical verification of storefront signage and logos against a GBP title")
+    sig = sub.add_parser(
+        "signage",
+        help="Optical verification of storefront signage and logos against a GBP title",
+        description=(
+            "Verdicts: supports_full_title, omits_suspect_terms, different_business, obstructed_or_no_sign; "
+            "logo-only marks without readable lettering abstain to operator review."
+        ),
+    )
     sig.add_argument("--title", required=True)
     sig.add_argument("--suspect-term", action="append", dest="suspect_terms", required=True)
+    sig.add_argument("--core-brand", help="Core brand the storefront trades under (derived from --title when omitted)")
     sig.add_argument("--image", action="append", dest="images", required=True, help="label=path to PNG/JPEG (auto-normalized to 280..1568px)")
     sig.add_argument("--no-normalize", action="store_true", help="Reject images outside 280..1568px instead of auto-normalizing")
     sig.add_argument("--api-key-file", help="Explicit file path containing TYPESAFE_API_KEY (refuses symlinks)")
@@ -233,9 +241,9 @@ def main(argv=None):
         elif args.command == "signage":
             images = _parse_images_arg(args.images, normalize=not args.no_normalize)
             if args.execute:
-                result = inspect_signage(args.title, args.suspect_terms, images, transport)
+                result = inspect_signage(args.title, args.suspect_terms, images, transport, core_brand=args.core_brand)
             else:
-                payload = signage_request(args.title, args.suspect_terms, images)
+                payload = signage_request(args.title, args.suspect_terms, images, core_brand=args.core_brand)
                 result = _preview_vision_payload(payload, images)
         elif args.command == "models":
             if not args.execute:
