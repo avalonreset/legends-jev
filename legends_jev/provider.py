@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import urllib.error
 import urllib.request
-from .core import encoded, refuse_symlink_tree
+from .core import IMAGES_HEADER, LONG_CONTEXT_HEADER, Invalid, encoded, refuse_symlink_tree
 
 API = "https://api.typesafe.ai/v1/"
 _API_KEY_RE = re.compile(r"^[\x21-\x7e]{1,512}$")
@@ -64,14 +64,27 @@ def uses_images(payload):
     return isinstance(questions, dict) and any(isinstance(q, dict) and q.get("type") == "box" for q in questions.values())
 
 
-def call(payload=None, *, api_key_file=None):
+def request_headers(payload=None, *, long_context=False):
+    """Return non-secret TypeSafe opt-in feature headers for a /v1/systemone request."""
+    if type(long_context) is not bool:
+        raise Invalid("long_context must be a boolean")
+    headers = {}
+    if payload is not None and uses_images(payload):
+        headers[IMAGES_HEADER] = "true"
+    if payload is not None and long_context:
+        headers[LONG_CONTEXT_HEADER] = "true"
+    return headers
+
+
+def call(payload=None, *, api_key_file=None, long_context=False):
+    if type(long_context) is not bool:
+        raise Invalid("long_context must be a boolean")
     key = resolve_api_key(api_key_file)
     if not key:
         raise RuntimeError("credential_not_provisioned")
     data = None if payload is None else encoded(payload)
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-    if uses_images(payload):
-        headers["TypeSafe-Danger-Zone-Images"] = "true"
+    headers.update(request_headers(payload, long_context=long_context))
     req = urllib.request.Request(API + ("models" if data is None else "systemone"), data=data, headers=headers)
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:

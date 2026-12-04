@@ -4,7 +4,7 @@
 
 ## Runtime Dependencies
 
-- **Pillow** (`Pillow>=10.0.0`, installed via `pip`): Historical Permission Notice and Disclaimer (HPND) / MIT-CMU style license. Used locally for in-process JPEG/PNG image normalization into `280..1568` pixel bounds without spawning external shell processes. `Pillow` is not vendored inside this repository.
+- **Pillow** (`Pillow>=10.0.0,<14`, installed via `pip`): Historical Permission Notice and Disclaimer (HPND) / MIT-CMU style license. Used locally for in-process JPEG/PNG image normalization into `280..1568` pixel bounds without spawning external shell processes. `Pillow` is not vendored inside this repository.
 
 ## Hosted Model Service
 

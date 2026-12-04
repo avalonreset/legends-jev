@@ -977,5 +977,307 @@ class UnchangedSurfacePins(unittest.TestCase):
         self.assertEqual(set(outputs["readiness"]), {"input_ready", "reason", "credential_env_present", "credential_present", "provider_verified"})
 
 
+class SignageV2ExtraEdgeTests(unittest.TestCase):
+    def setUp(self):
+        self.images = {"main": signage_image()}
+
+    def test_derive_core_brand_unicode_separators_accents_and_duplicates(self):
+        derive = core.derive_core_brand
+        self.assertEqual(
+            derive("DeSano \u2014 Pizzeria Napoletana \u00b7 Best Pizza", ["Pizzeria Napoletana", "Best Pizza"]),
+            "DeSano",
+        )
+        self.assertEqual(
+            derive("Caf\u00e9 Lumi\u00e8re \u2013 Artisan Coffee \u2022 Bakery", ["Artisan Coffee", "Bakery"]),
+            "Caf\u00e9 Lumi\u00e8re",
+        )
+        self.assertEqual(
+            derive("7-Eleven Convenience Store", ["Convenience Store", "convenience store"]),
+            "7-Eleven",
+        )
+        self.assertEqual(
+            derive("[24/7] Apex Roofing & Siding (Best Roofers)", ["24/7", "Best Roofers"]),
+            "Apex Roofing & Siding",
+        )
+
+    def test_logo_only_ambiguous_core_brand_abstains_for_every_verdict(self):
+        for verdict in core.SIGNAGE_VERDICTS:
+            with self.subTest(verdict=verdict):
+                res = core.inspect_signage(
+                    "DeSano Pizzeria Napoletana",
+                    ["Pizzeria Napoletana"],
+                    self.images,
+                    lambda p, v=verdict: signage_response(
+                        p, verdict=v, conf=0.95, sign=0.90, core_shown=0.50, suspect=0.05
+                    ),
+                )
+                self.assertEqual(res["status"], "operator_fallback")
+                self.assertEqual(res["reason"], "unknown_or_uncertain")
+                self.assertEqual(res["verdict"], verdict)
+                self.assertEqual(res["core_brand_shown"], 0.50)
+
+
+class LongContextTests(unittest.TestCase):
+    def setUp(self):
+        self.e = materialize(fixture_cases()[0])
+        self.images = {"main": signage_image()}
+
+    @staticmethod
+    def _header(req, name):
+        lowered = {k.lower(): v for k, v in req.header_items()}
+        return lowered.get(name.lower())
+
+    def _fake_http_open(self, body_dict):
+        captured = []
+
+        class FakeResponse:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                return False
+
+            def read(self_inner, n=-1):
+                return json.dumps(body_dict).encode("utf-8")
+
+        def fake_open(req, timeout=30):
+            captured.append(req)
+            return FakeResponse()
+
+        return captured, fake_open
+
+    def test_request_headers_helper_default_opt_in_and_type_checks(self):
+        text_payload = core.request(self.e)
+        vision_payload = core.signage_request("DeSano Pizzeria Napoletana", ["Pizzeria Napoletana"], self.images)
+        self.assertEqual(provider.request_headers(text_payload), {})
+        self.assertEqual(
+            provider.request_headers(text_payload, long_context=True),
+            {core.LONG_CONTEXT_HEADER: "true"},
+        )
+        self.assertEqual(
+            provider.request_headers(vision_payload),
+            {core.IMAGES_HEADER: "true"},
+        )
+        self.assertEqual(
+            provider.request_headers(vision_payload, long_context=True),
+            {core.IMAGES_HEADER: "true", core.LONG_CONTEXT_HEADER: "true"},
+        )
+        self.assertEqual(provider.request_headers(None, long_context=True), {})
+        for bad in ("true", 1, 0, None):
+            with self.subTest(bad=bad), self.assertRaises(core.Invalid):
+                provider.request_headers(text_payload, long_context=bad)
+
+    def test_provider_call_attaches_long_context_header_only_when_requested(self):
+        text_payload = core.request(self.e)
+        vision_payload = core.signage_request("DeSano Pizzeria Napoletana", ["Pizzeria Napoletana"], self.images)
+        for label, payload, lc, expect_img, expect_lc in (
+            ("text_default", text_payload, False, None, None),
+            ("text_long", text_payload, True, None, "true"),
+            ("vision_default", vision_payload, False, "true", None),
+            ("vision_long", vision_payload, True, "true", "true"),
+            ("models_long", None, True, None, None),
+        ):
+            with self.subTest(label=label):
+                body = {"models": []} if payload is None else (
+                    signage_response(payload) if payload is vision_payload else response(payload)
+                )
+                captured, fake_open = self._fake_http_open(body)
+                with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                    os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+                ):
+                    opener.return_value.open.side_effect = fake_open
+                    provider.call(payload, long_context=lc)
+                self.assertEqual(len(captured), 1)
+                req = captured[0]
+                self.assertEqual(self._header(req, core.IMAGES_HEADER), expect_img)
+                self.assertEqual(self._header(req, core.LONG_CONTEXT_HEADER), expect_lc)
+                self.assertEqual(self._header(req, "Authorization"), "Bearer test-secret")
+        with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+            os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+        ):
+            with self.assertRaises(core.Invalid):
+                provider.call(text_payload, long_context="true")
+            self.assertEqual(opener.return_value.open.call_count, 0)
+
+    def test_core_long_context_wiring_guards_and_receipt_annotations(self):
+        # Default receipts omit long_context keys
+        default_decide = core.decide(self.e, response)
+        self.assertNotIn("long_context", default_decide)
+        self.assertNotIn("long_context_warning", default_decide)
+
+        # Unsupported 1-arg transport fails closed before invoking transport
+        with self.assertRaises(core.Invalid):
+            core.decide(self.e, lambda p: self.fail("should not call"), long_context=True)
+        with self.assertRaises(core.Invalid):
+            core.inspect_ocr("Read", self.images, lambda p: self.fail("should not call"), long_context=True)
+        with self.assertRaises(core.Invalid):
+            core.inspect_signage(
+                "DeSano Pizzeria", ["Pizzeria"], self.images, lambda p: self.fail("should not call"), long_context=True
+            )
+        # Non-bool long_context fails closed before invoking transport
+        with self.assertRaises(core.Invalid):
+            core.decide(self.e, provider.call, long_context="yes")
+
+        # End-to-end decide with provider.call and long_context=True attaches exact header and records warning
+        payload = core.request(self.e)
+        captured, fake_open = self._fake_http_open(response(payload))
+        with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+            os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+        ):
+            opener.return_value.open.side_effect = fake_open
+            res = core.decide(self.e, provider.call, long_context=True)
+        self.assertEqual(res["status"], "suggestion")
+        self.assertTrue(res["long_context"])
+        self.assertEqual(res["context_limit_tokens"], core.LONG_CONTEXT_TOKENS)
+        self.assertEqual(res["long_context_warning"], core.LONG_CONTEXT_WARNING)
+        self.assertEqual(self._header(captured[0], core.LONG_CONTEXT_HEADER), "true")
+
+        # Fallback receipt with long_context=True also records the opt-in warning cleanly
+        with patch.dict(os.environ, {}, clear=True):
+            fb = core.inspect_signage(
+                "DeSano Pizzeria Napoletana", ["Pizzeria Napoletana"], self.images, provider.call, long_context=True
+            )
+        self.assertEqual(fb["status"], "operator_fallback")
+        self.assertEqual(fb["reason"], "credential_not_provisioned")
+        self.assertTrue(fb["long_context"])
+        self.assertEqual(fb["context_limit_tokens"], 262_000)
+        self.assertIn("262k", fb["long_context_warning"])
+
+        # inspect_ocr with long_context=True forwards kwarg
+        seen = []
+        def ocr_transport(p, *, long_context=False):
+            seen.append(long_context)
+            return {
+                "model": core.MODEL,
+                "answers": {
+                    "goal_supported": {"type": "noul", "noul": 0.95},
+                    "readability": {
+                        "type": "score",
+                        "score": 1.9,
+                        "confidence": 0.95,
+                        "legend": {str(i): v for i, v in enumerate(p["questions"]["readability"]["criteria"])},
+                        "probabilities": {"0": 0.0, "1": 0.1, "2": 0.9},
+                    },
+                    "locate_0_visible": {"type": "noul", "noul": 0.9},
+                    "locate_0_box": {
+                        "type": "box",
+                        "box": {"top": 0.1, "bottom": 0.4, "left": 0.1, "right": 0.4},
+                        "confidence": 0.9,
+                    },
+                },
+                "usage": {"input_tokens": 500, "output_tokens": 20},
+            }
+        ocr_res = core.inspect_ocr("Find logo", self.images, ocr_transport, long_context=True)
+        self.assertEqual(seen, [True])
+        self.assertEqual(ocr_res["status"], "suggestion")
+        self.assertTrue(ocr_res["long_context"])
+        self.assertEqual(ocr_res["context_limit_tokens"], 262_000)
+
+    def test_cli_long_context_previews_and_execute_with_api_key_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "evidence.json"
+            env_file.write_text(json.dumps(self.e), encoding="utf-8")
+            img_path = Path(tmp) / "main.png"
+            img_path.write_bytes(valid_rgb_png_bytes(400, 300))
+            key_file = Path(tmp) / "typesafe.key"
+            key_file.write_text("ts-long-secret\n", encoding="utf-8")
+
+            # Offline previews with --long-context never touch network and report exact headers + warning
+            with patch("legends_jev.cli.call", side_effect=AssertionError("network")):
+                for cmd, expect_images in (
+                    (["preview", "--input", str(env_file), "--long-context"], False),
+                    (["decide", "--input", str(env_file), "--long-context"], False),
+                    (["ocr", "--goal", "Check", "--image", f"main={img_path}", "--long-context"], True),
+                    (
+                        [
+                            "signage",
+                            "--title",
+                            "DeSano Pizzeria Napoletana",
+                            "--suspect-term",
+                            "Pizzeria Napoletana",
+                            "--core-brand",
+                            "DeSano",
+                            "--image",
+                            f"main={img_path}",
+                            "--long-context",
+                        ],
+                        True,
+                    ),
+                ):
+                    with self.subTest(cmd=cmd[0]):
+                        buf = io.StringIO()
+                        with patch("sys.stdout", buf):
+                            self.assertEqual(main(cmd), 0)
+                        out = json.loads(buf.getvalue())
+                        self.assertTrue(out["preview"])
+                        self.assertFalse(out["provider_called"])
+                        self.assertTrue(out["long_context"])
+                        self.assertEqual(out["context_limit_tokens"], 262_000)
+                        self.assertIn("TypeSafe-Danger-Zone-Long-Context", out["long_context_warning"])
+                        self.assertEqual(out["headers"][core.LONG_CONTEXT_HEADER], "true")
+                        if expect_images:
+                            self.assertEqual(out["headers"][core.IMAGES_HEADER], "true")
+                        else:
+                            self.assertNotIn(core.IMAGES_HEADER, out["headers"])
+
+                # doctor reports opt-in capability
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    self.assertEqual(main(["doctor"]), 0)
+                self.assertTrue(json.loads(buf.getvalue())["long_context_opt_in"])
+
+            # Execute through real provider.call + --api-key-file verifying outgoing HTTP headers
+            sig_payload = core.signage_request(
+                "DeSano Pizzeria Napoletana",
+                ["Pizzeria Napoletana"],
+                {"main": core.load_image_entry(img_path)},
+                core_brand="DeSano",
+            )
+            captured, fake_open = self._fake_http_open(signage_response(sig_payload))
+            with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                os.environ, {}, clear=True
+            ):
+                opener.return_value.open.side_effect = fake_open
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main([
+                        "signage",
+                        "--title", "DeSano Pizzeria Napoletana",
+                        "--suspect-term", "Pizzeria Napoletana",
+                        "--core-brand", "DeSano",
+                        "--image", f"main={img_path}",
+                        "--long-context",
+                        "--api-key-file", str(key_file),
+                        "--execute",
+                    ])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["schema"], "legends-jev/signage-receipt-v2")
+            self.assertEqual(out["status"], "suggestion")
+            self.assertEqual(out["core_brand_source"], "explicit")
+            self.assertTrue(out["long_context"])
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(self._header(captured[0], core.IMAGES_HEADER), "true")
+            self.assertEqual(self._header(captured[0], core.LONG_CONTEXT_HEADER), "true")
+            self.assertEqual(self._header(captured[0], "Authorization"), "Bearer ts-long-secret")
+
+            # Execute decide --long-context --execute via env key
+            dec_payload = core.request(self.e)
+            captured_dec, fake_open_dec = self._fake_http_open(response(dec_payload))
+            with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                os.environ, {"TYPESAFE_API_KEY": "ts-env-secret"}, clear=True
+            ):
+                opener.return_value.open.side_effect = fake_open_dec
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["decide", "--input", str(env_file), "--long-context", "--execute"])
+            self.assertEqual(rc, 0)
+            dec_out = json.loads(buf.getvalue())
+            self.assertEqual(dec_out["status"], "suggestion")
+            self.assertTrue(dec_out["long_context"])
+            self.assertEqual(self._header(captured_dec[0], core.LONG_CONTEXT_HEADER), "true")
+            self.assertIsNone(self._header(captured_dec[0], core.IMAGES_HEADER))
+
+
 if __name__ == "__main__":
     unittest.main()

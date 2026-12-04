@@ -1,5 +1,9 @@
 """Decision advice and optical recognition only; no capture, browser connection, or actuation."""
 from .core import (
+    IMAGES_HEADER,
+    LONG_CONTEXT_HEADER,
+    LONG_CONTEXT_TOKENS,
+    LONG_CONTEXT_WARNING,
     MODEL,
     Invalid,
     decide,
@@ -17,11 +21,15 @@ from .core import (
     signage_request,
     validate,
 )
-from .provider import call
+from .provider import call, request_headers
 
 __version__ = "0.3.0"
 
 __all__ = [
+    "IMAGES_HEADER",
+    "LONG_CONTEXT_HEADER",
+    "LONG_CONTEXT_TOKENS",
+    "LONG_CONTEXT_WARNING",
     "MODEL",
     "Invalid",
     "__version__",
@@ -38,6 +46,7 @@ __all__ = [
     "preflight",
     "prepare_image_bytes",
     "request",
+    "request_headers",
     "signage_request",
     "validate",
 ]

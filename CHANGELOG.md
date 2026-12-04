@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 - 2026-11-23
+## 0.3.0 - 2026-12-03
 
 - Behavior fix for `signage`: a readable storefront showing a different business no longer passes as `omits_suspect_terms`. The request now carries the core brand in `state.core_brand`, asks a new `core_brand_shown` question, and adds a fourth verdict, `different_business`. The receipt schema moves to `legends-jev/signage-receipt-v2`. It keeps every v1 field and adds `verdict_confidence`, `core_brand_shown`, `core_brand`, and `core_brand_source`.
 - Add `derive_core_brand()` to strip whole suspect phrases from a stuffed title. It removes the longest phrase first and never cuts inside a longer word. It refuses with an instruction to pass `--core-brand` when no defensible brand remains. `signage --core-brand` and `signage_request(..., core_brand=...)` / `inspect_signage(..., core_brand=...)` override it, recorded as `core_brand_source: explicit`. Three-argument calls keep working and derive the brand.
@@ -10,7 +10,9 @@
   - `different_business` needs sign at least 0.70 and core brand at most 0.25.
   - `obstructed_or_no_sign` needs sign at most 0.35.
   - Logo-only marks without readable lettering abstain to operator review. The paired street-view questions are unchanged.
-- Compatibility: `decide`, `direct`, `preview`, `readiness`, `ocr`, `models`, and `benchmark` keep their schemas, rubrics, thresholds and output shapes. Pillow stays the only dependency.
+- Add explicit opt-in `262k` long-context support via `--long-context` (`preview`, `decide`, `ocr`, `signage`) and `long_context=False` in `provider.call()`, `provider.request_headers()`, `core.decide()`, `core.inspect_ocr()`, and `core.inspect_signage()`. Attaches `TypeSafe-Danger-Zone-Long-Context: true` only when explicitly requested, keeping TypeSafe's default `64k/32k` context limits and unchanged default receipt shapes otherwise, and surfacing an explicit latency/accuracy/cost warning in previews and opt-in receipts.
+- Bound runtime dependency to `Pillow>=10.0.0,<14` (covering live Pillow `13.0.0`) across `pyproject.toml`, CI, and notices, and refresh `docs/UPSTREAM.md` verification to `2026-12-03` (`jev-1.14.0` parity and rationale for keeping stdlib `urllib` over `typesafe-sdk 0.7.6`).
+- Compatibility: `decide`, `direct`, `preview`, `readiness`, `ocr`, `models`, and `benchmark` keep their default schemas, rubrics, thresholds and output shapes. Pillow stays the only runtime dependency.
 
 ## 0.2.7 - 2026-12-02
 

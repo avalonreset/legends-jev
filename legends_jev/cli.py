@@ -7,6 +7,8 @@ from pathlib import Path
 import statistics
 from . import __version__
 from .core import (
+    LONG_CONTEXT_TOKENS,
+    LONG_CONTEXT_WARNING,
     MODEL,
     Invalid,
     decide,
@@ -21,7 +23,7 @@ from .core import (
     signage_request,
     validate,
 )
-from .provider import call, credential_present, read_api_key_file
+from .provider import call, credential_present, read_api_key_file, request_headers
 
 
 def read(path):
@@ -73,7 +75,7 @@ def _parse_choices_arg(specs):
     return choices
 
 
-def _preview_vision_payload(payload, images):
+def _preview_vision_payload(payload, images, *, long_context=False):
     preview_assets = {
         k: {
             "type": v["type"],
@@ -92,13 +94,18 @@ def _preview_vision_payload(payload, images):
         }
         for label, entry in images.items()
     }
-    return {
+    preview = {
         "preview": True,
         "provider_called": False,
-        "headers": {"TypeSafe-Danger-Zone-Images": "true"},
+        "headers": request_headers(payload, long_context=long_context),
         "image_dimensions": dimensions,
         "request": dict(payload, assets=preview_assets),
     }
+    if long_context:
+        preview["long_context"] = True
+        preview["context_limit_tokens"] = LONG_CONTEXT_TOKENS
+        preview["long_context_warning"] = LONG_CONTEXT_WARNING
+    return preview
 
 
 def benchmark(execute=False, *, transport=call):
@@ -142,6 +149,12 @@ def main(argv=None):
         p.add_argument("--output")
         p.add_argument("--overwrite", action="store_true", help="Overwrite existing --output file if present")
         p.add_argument("--api-key-file", help="Explicit file path containing TYPESAFE_API_KEY (refuses symlinks)")
+        if name in ("preview", "decide"):
+            p.add_argument(
+                "--long-context",
+                action="store_true",
+                help="Opt in to TypeSafe-Danger-Zone-Long-Context: true (raises 64k/32k limits to 262k tokens; increases latency and cost exposure)",
+            )
         if name == "decide":
             p.add_argument("--execute", action="store_true")
 
@@ -152,6 +165,11 @@ def main(argv=None):
     ocr.add_argument("--locate", action="append", dest="locate_targets", help="Visual or text target to localize with a bounding box (repeatable, 1..4)")
     ocr.add_argument("--choice", action="append", dest="choices", help="key=description classification option (repeatable, 1..8)")
     ocr.add_argument("--no-normalize", action="store_true", help="Reject images outside 280..1568px instead of auto-normalizing")
+    ocr.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Opt in to TypeSafe-Danger-Zone-Long-Context: true (raises 64k/32k limits to 262k tokens; increases latency and cost exposure)",
+    )
     ocr.add_argument("--api-key-file", help="Explicit file path containing TYPESAFE_API_KEY (refuses symlinks)")
     ocr.add_argument("--execute", action="store_true")
     ocr.add_argument("--output")
@@ -170,6 +188,11 @@ def main(argv=None):
     sig.add_argument("--core-brand", help="Core brand the storefront trades under (derived from --title when omitted)")
     sig.add_argument("--image", action="append", dest="images", required=True, help="label=path to PNG/JPEG (auto-normalized to 280..1568px)")
     sig.add_argument("--no-normalize", action="store_true", help="Reject images outside 280..1568px instead of auto-normalizing")
+    sig.add_argument(
+        "--long-context",
+        action="store_true",
+        help="Opt in to TypeSafe-Danger-Zone-Long-Context: true (raises 64k/32k limits to 262k tokens; increases latency and cost exposure)",
+    )
     sig.add_argument("--api-key-file", help="Explicit file path containing TYPESAFE_API_KEY (refuses symlinks)")
     sig.add_argument("--execute", action="store_true")
     sig.add_argument("--output")
@@ -186,7 +209,12 @@ def main(argv=None):
         api_key_file = getattr(args, "api_key_file", None) or getattr(args, "top_api_key_file", None)
         if api_key_file is not None:
             read_api_key_file(api_key_file)
-        transport = (lambda payload=None: call(payload, api_key_file=api_key_file)) if api_key_file is not None else call
+            def transport(payload=None, *, long_context=False):
+                if long_context:
+                    return call(payload, api_key_file=api_key_file, long_context=True)
+                return call(payload, api_key_file=api_key_file)
+        else:
+            transport = call
         overwrite = bool(getattr(args, "overwrite", False))
         if getattr(args, "output", None):
             out_path = refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
@@ -214,6 +242,7 @@ def main(argv=None):
                 "visual_grounding": True,
                 "optical_recognition": True,
                 "auto_image_normalization": True,
+                "long_context_opt_in": True,
             }
         elif args.command == "sample":
             result = materialize(fixture_cases()[0])
@@ -228,6 +257,7 @@ def main(argv=None):
                     expect_texts=args.expect_texts,
                     locate_targets=args.locate_targets,
                     choices=choices,
+                    long_context=args.long_context,
                 )
             else:
                 payload = ocr_request(
@@ -237,14 +267,21 @@ def main(argv=None):
                     locate_targets=args.locate_targets,
                     choices=choices,
                 )
-                result = _preview_vision_payload(payload, images)
+                result = _preview_vision_payload(payload, images, long_context=args.long_context)
         elif args.command == "signage":
             images = _parse_images_arg(args.images, normalize=not args.no_normalize)
             if args.execute:
-                result = inspect_signage(args.title, args.suspect_terms, images, transport, core_brand=args.core_brand)
+                result = inspect_signage(
+                    args.title,
+                    args.suspect_terms,
+                    images,
+                    transport,
+                    core_brand=args.core_brand,
+                    long_context=args.long_context,
+                )
             else:
                 payload = signage_request(args.title, args.suspect_terms, images, core_brand=args.core_brand)
-                result = _preview_vision_payload(payload, images)
+                result = _preview_vision_payload(payload, images, long_context=args.long_context)
         elif args.command == "models":
             if not args.execute:
                 result = {"preview": True, "endpoint": "GET /v1/models", "provider_called": False}
@@ -268,10 +305,15 @@ def main(argv=None):
             elif args.command == "direct":
                 result = direct(envelope)
             elif args.command == "decide" and args.execute:
-                result = decide(envelope, transport)
+                result = decide(envelope, transport, long_context=args.long_context)
             else:
                 payload = request(envelope)
                 result = {"preview": True, "provider_called": False, "preflight_reason": reason, "request": payload}
+                if getattr(args, "long_context", False):
+                    result["headers"] = request_headers(payload, long_context=True)
+                    result["long_context"] = True
+                    result["context_limit_tokens"] = LONG_CONTEXT_TOKENS
+                    result["long_context_warning"] = LONG_CONTEXT_WARNING
         serialized = json.dumps(result, indent=2, allow_nan=False)
         if getattr(args, "output", None):
             out_target = refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")

@@ -34,6 +34,11 @@ captures screens or executes actions.
    `--core-brand "<brand on the sign>"`; the receipt records `core_brand_source`.
    Logo-only marks without readable lettering abstain to operator review.
 5. Run without `--execute` first to preview the structured request offline.
+   Default requests keep TypeSafe's `64k` per-request / `32k` per-question
+   limits; pass `--long-context` on `preview`, `decide`, `ocr`, or `signage`
+   only when a multi-image or dense request needs `262k` tokens (attaches
+   `TypeSafe-Danger-Zone-Long-Context: true`; same `$0.042/Mtok` input rate,
+   higher latency and cost exposure, possible accuracy drop).
    Provision `TYPESAFE_API_KEY` via the environment or pass an explicit
    `--api-key-file <path>` (symlinks refused). An existing authorized task may
    cover explicit execution; do not add a redundant prompt.

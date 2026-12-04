@@ -2,6 +2,7 @@
 import base64
 import datetime as dt
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -13,6 +14,16 @@ import zlib
 
 MODEL = "jev-1.14.0"
 SUPPORTED_MODELS = ("jev-1.14.0", "jev-1.13.0")
+IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
+LONG_CONTEXT_HEADER = "TypeSafe-Danger-Zone-Long-Context"
+DEFAULT_REQUEST_CONTEXT_TOKENS = 64_000
+DEFAULT_QUESTION_CONTEXT_TOKENS = 32_000
+LONG_CONTEXT_TOKENS = 262_000
+LONG_CONTEXT_WARNING = (
+    "TypeSafe-Danger-Zone-Long-Context: true raises per-request and per-question limits "
+    "from 64k/32k to 262k tokens; input tokens remain billed at $0.042/Mtok (outputs free), "
+    "but longer contexts increase latency, cost exposure, and may reduce accuracy."
+)
 MAX_BYTES = 16000
 MAX_IMAGE_BYTES = 4_000_000
 MAX_RAW_INPUT_IMAGE_BYTES = 16_000_000
@@ -57,6 +68,31 @@ def require(ok, message):
 
 def text(value, limit=2000):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit
+
+
+def _check_long_context(long_context, transport=None):
+    require(type(long_context) is bool, "long_context must be a boolean")
+    if not long_context or transport is None:
+        return
+    try:
+        sig = inspect.signature(transport)
+    except (TypeError, ValueError):
+        return
+    params = sig.parameters
+    accepts_kw = (
+        "long_context" in params
+        and params["long_context"].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    require(accepts_kw, "Transport does not support long_context")
+
+
+def _invoke_transport(transport, payload, *, long_context=False):
+    if long_context:
+        return transport(payload, long_context=True)
+    return transport(payload)
 
 
 def parse_image_header(raw, max_bytes=MAX_IMAGE_BYTES):
@@ -704,8 +740,9 @@ def ocr_request(goal, images, *, expect_texts=None, locate_targets=None, choices
     return payload
 
 
-def inspect_ocr(goal, images, transport, *, expect_texts=None, locate_targets=None, choices=None):
+def inspect_ocr(goal, images, transport, *, expect_texts=None, locate_targets=None, choices=None, long_context=False):
     """Run general-purpose OCR and optical grounding over supplied images and return a typed receipt."""
+    _check_long_context(long_context, transport)
     start = time.perf_counter()
     _, _, image_meta = _compile_image_bundle(images)
     payload = ocr_request(
@@ -746,8 +783,14 @@ def inspect_ocr(goal, images, transport, *, expect_texts=None, locate_targets=No
         "actuated": False,
         "input_sha256": input_hash,
     }
+    if long_context:
+        base.update(
+            long_context=True,
+            context_limit_tokens=LONG_CONTEXT_TOKENS,
+            long_context_warning=LONG_CONTEXT_WARNING,
+        )
     try:
-        raw = transport(payload)
+        raw = _invoke_transport(transport, payload, long_context=long_context)
         answers = validate_response(raw, payload)
     except (RuntimeError, Invalid) as exc:
         base.update(
@@ -1026,8 +1069,9 @@ def signage_request(gbp_title, suspect_terms, images, core_brand=None):
     return payload
 
 
-def inspect_signage(gbp_title, suspect_terms, images, transport, core_brand=None):
+def inspect_signage(gbp_title, suspect_terms, images, transport, core_brand=None, *, long_context=False):
     """Run optical recognition over supplied storefront/logo images and return a typed receipt."""
+    _check_long_context(long_context, transport)
     start = time.perf_counter()
     _, _, image_meta = _compile_image_bundle(images)
     payload = signage_request(gbp_title, suspect_terms, images, core_brand=core_brand)
@@ -1060,8 +1104,14 @@ def inspect_signage(gbp_title, suspect_terms, images, transport, core_brand=None
         "actuated": False,
         "input_sha256": input_hash,
     }
+    if long_context:
+        base.update(
+            long_context=True,
+            context_limit_tokens=LONG_CONTEXT_TOKENS,
+            long_context_warning=LONG_CONTEXT_WARNING,
+        )
     try:
-        raw = transport(payload)
+        raw = _invoke_transport(transport, payload, long_context=long_context)
         answers = validate_response(raw, payload)
     except (RuntimeError, Invalid) as exc:
         base.update(
@@ -1113,20 +1163,36 @@ def receipt(envelope, reason, **extra):
             "actuated": False, "input_sha256": hashlib.sha256(encoded(envelope)).hexdigest(), **extra}
 
 
-def decide(envelope, transport, now=None):
+def decide(envelope, transport, now=None, *, long_context=False):
+    _check_long_context(long_context, transport)
     start = time.perf_counter()
+    extra_context = (
+        {
+            "long_context": True,
+            "context_limit_tokens": LONG_CONTEXT_TOKENS,
+            "long_context_warning": LONG_CONTEXT_WARNING,
+        }
+        if long_context
+        else {}
+    )
     reason = preflight(envelope, now)
     if reason:
-        return receipt(envelope, reason, provider_called=False, latency_ms=0)
+        return receipt(envelope, reason, provider_called=False, latency_ms=0, **extra_context)
     payload = request(envelope)
     try:
-        raw = transport(payload)
+        raw = _invoke_transport(transport, payload, long_context=long_context)
         answers = validate_response(raw, payload)
     except (RuntimeError, Invalid) as exc:
         # Only fixed, locally defined errors are allowed from the transport.
-        return receipt(envelope, str(exc), provider_called=str(exc) != "credential_not_provisioned", latency_ms=round((time.perf_counter() - start) * 1000, 3))
+        return receipt(
+            envelope,
+            str(exc),
+            provider_called=str(exc) != "credential_not_provisioned",
+            latency_ms=round((time.perf_counter() - start) * 1000, 3),
+            **extra_context,
+        )
     metrics = {"provider_called": True, "latency_ms": round((time.perf_counter() - start) * 1000, 3), "model": MODEL,
-               "answers": answers, "usage": {k: raw["usage"][k] for k in ("input_tokens", "output_tokens")}, "estimated_usd_at_2026_09_29_rate": raw["usage"]["input_tokens"] * .042 / 1e6}
+               "answers": answers, "usage": {k: raw["usage"][k] for k in ("input_tokens", "output_tokens")}, "estimated_usd_at_2026_09_29_rate": raw["usage"]["input_tokens"] * .042 / 1e6, **extra_context}
     images = envelope["evidence"].get("images")
     if images and "target_box" in answers and "target_visible" in answers:
         _, _, image_meta = _compile_image_bundle(images)
