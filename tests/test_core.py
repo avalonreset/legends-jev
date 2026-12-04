@@ -2202,6 +2202,24 @@ class Stage4CCarbonPass2Tests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(buf.getvalue())["input_ready"])
 
+            # Strict O(N) performance on 50,000 repeated escaped quotes in an unterminated string (< 1.0s)
+            import time
+            unterm_50k = '{"x": "' + (r'\"' * 50_000)
+            t0 = time.perf_counter()
+            core._check_json_depth(unterm_50k)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 1.0)
+            with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+            ):
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = unterm_50k.encode("utf-8")
+                t1 = time.perf_counter()
+                rec_unterm = core.decide(self.e, provider.call)
+                elapsed_call = time.perf_counter() - t1
+            self.assertLess(elapsed_call, 1.0)
+            self.assertEqual(rec_unterm["status"], "operator_fallback")
+            self.assertEqual(rec_unterm["reason"], "provider_invalid_json")
+
             # 3. Extra keys (1e500, NaN, or arbitrary strings) and bad optional width/height in evidence.images.<label>
             b64 = base64.b64encode(minimal_png_bytes(800, 600)).decode("ascii")
             for bad_extra in (

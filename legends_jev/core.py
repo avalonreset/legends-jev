@@ -36,7 +36,7 @@ MAX_IMAGE_DIMENSION = 16384
 MAX_IMAGE_PIXELS = 25_000_000
 MAX_USAGE_TOKENS = 1_000_000_000
 MAX_JSON_DEPTH = 64
-_JSON_DEPTH_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?$)|([\[\]{}])', re.DOTALL)
+_JSON_DEPTH_TOKEN_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"?|([{\[\]}])')
 _PNG_VALID_BIT_DEPTHS = {
     0: (1, 2, 4, 8, 16),
     2: (8, 16),
