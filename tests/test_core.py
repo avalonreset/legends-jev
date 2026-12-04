@@ -1472,7 +1472,7 @@ class Stage4HardeningTests(unittest.TestCase):
 
         # Cross-platform unnormalized '..' traversal and relative ancestor check via mocked link predicate
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(os.path.abspath(tmp))
+            root = Path(os.path.realpath(tmp))
             fake_link = root / "link_dir"
             fake_link.mkdir()
             sub = fake_link / "sub"
