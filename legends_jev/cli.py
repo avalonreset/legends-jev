@@ -5,12 +5,15 @@ import json
 import os
 from pathlib import Path
 import statistics
+import tempfile
 from . import __version__
 from .core import (
     LONG_CONTEXT_TOKENS,
     LONG_CONTEXT_WARNING,
     MODEL,
     Invalid,
+    _is_symlink_or_junction,
+    _reject_nonfinite,
     decide,
     direct,
     inspect_ocr,
@@ -33,8 +36,8 @@ def read(path):
     if len(raw) > 16000:
         raise Invalid("Input file exceeds 16KB")
     try:
-        return json.loads(raw)
-    except (ValueError, UnicodeError):
+        return json.loads(raw, parse_constant=_reject_nonfinite)
+    except (ValueError, UnicodeError, RecursionError):
         raise Invalid("Input file is not valid JSON") from None
 
 
@@ -220,6 +223,8 @@ def main(argv=None):
             out_path = refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
             if out_path.is_dir():
                 raise Invalid("Output path cannot be a directory")
+            if not out_path.parent.is_dir():
+                raise Invalid("Output parent directory does not exist")
             if out_path.exists() and not overwrite:
                 raise Invalid("Output exists; choose a new receipt or pass --overwrite")
         if args.command == "guide":
@@ -317,9 +322,39 @@ def main(argv=None):
         serialized = json.dumps(result, indent=2, allow_nan=False)
         if getattr(args, "output", None):
             out_target = refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
-            open_mode = "w" if overwrite else "x"
-            with out_target.open(open_mode, encoding="utf-8") as stream:
-                stream.write(serialized + "\n")
+            if out_target.is_dir():
+                raise Invalid("Output path cannot be a directory")
+            if not out_target.parent.is_dir():
+                raise Invalid("Output parent directory does not exist")
+            if overwrite:
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        newline="\n",
+                        dir=out_target.parent,
+                        prefix=".legends-jev-",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as stream:
+                        tmp_path = Path(stream.name)
+                        stream.write(serialized + "\n")
+                        stream.flush()
+                    refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
+                    if _is_symlink_or_junction(out_target):
+                        raise Invalid("Output path cannot be a symlink")
+                    os.replace(tmp_path, out_target)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            else:
+                with out_target.open("x", encoding="utf-8", newline="\n") as stream:
+                    stream.write(serialized + "\n")
             print(json.dumps({"receipt": str(args.output), "written": True}))
         else:
             print(serialized)

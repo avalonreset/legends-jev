@@ -11,6 +11,7 @@ import re
 import stat
 import struct
 import time
+import warnings
 import zlib
 
 MODEL = "jev-1.14.0"
@@ -77,6 +78,12 @@ def _is_symlink_or_junction(p: Path) -> bool:
 
 def refuse_symlink_tree(path, error_cls=Invalid, message="Path cannot be a symlink"):
     raw_str = os.fspath(path)
+    if isinstance(raw_str, bytes):
+        if b"\x00" in raw_str:
+            raise error_cls(message)
+        raw_str = os.fsdecode(raw_str)
+    if "\x00" in raw_str:
+        raise error_cls(message)
     raw = Path(raw_str)
     if raw.drive and raw.root:
         base = Path(raw.anchor)
@@ -123,6 +130,10 @@ def refuse_symlink_tree(path, error_cls=Invalid, message="Path cannot be a symli
     return target
 
 
+def _reject_nonfinite(_):
+    raise ValueError("non_finite_json")
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -143,6 +154,10 @@ def _check_long_context(long_context, transport=None):
     try:
         sig = inspect.signature(transport)
     except (TypeError, ValueError):
+        require(
+            getattr(transport, "supports_long_context", False) is True,
+            "Transport does not support long_context",
+        )
         return
     params = sig.parameters
     accepts_kw = (
@@ -167,7 +182,16 @@ def parse_image_header(raw, max_bytes=MAX_IMAGE_BYTES):
     data = bytes(raw)
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         require(len(data) >= 24 and data[12:16] == b"IHDR", "Invalid PNG header")
-        require(b"acTL" not in data[:4096], "Animated PNG is not supported")
+        pos = 8
+        while pos + 8 <= len(data):
+            length = struct.unpack(">I", data[pos:pos + 4])[0]
+            ctype = data[pos + 4:pos + 8]
+            require(ctype != b"acTL", "Animated PNG is not supported")
+            if ctype == b"IEND":
+                break
+            if pos + 12 + length > len(data):
+                break
+            pos += 12 + length
         width, height = struct.unpack(">II", data[16:24])
         require(width > 0 and height > 0, "Invalid PNG dimensions")
         require(
@@ -216,6 +240,8 @@ def inspect_image_bytes(raw):
         MIN_IMAGE_DIM <= width <= MAX_IMAGE_DIM and MIN_IMAGE_DIM <= height <= MAX_IMAGE_DIM,
         f"Image dimensions {width}x{height} must be within {MIN_IMAGE_DIM}..{MAX_IMAGE_DIM}",
     )
+    if fmt == "png":
+        _check_png_idat_bounds(raw)
     return fmt, width, height
 
 
@@ -379,12 +405,16 @@ _ADAM7_PASSES = (
 
 def _check_png_idat_bounds(data):
     """Reject PNGs whose IDAT zlib stream expands beyond declared IHDR dimensions (CWE-409)."""
+    if not isinstance(data, (bytes, bytearray)):
+        data = bytes(data)
     if len(data) < 29 or not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
         return
     width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data[16:29])
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
     if (
-        channels is None
+        width <= 0
+        or height <= 0
+        or channels is None
         or bit_depth not in (1, 2, 4, 8, 16)
         or comp != 0
         or filt != 0
@@ -400,30 +430,40 @@ def _check_png_idat_bounds(data):
             ph = (height - y0 + dy - 1) // dy if height > y0 else 0
             if pw > 0 and ph > 0:
                 expected += ph * (1 + (pw * channels * bit_depth + 7) // 8)
-    idat = bytearray()
+    decomp = zlib.decompressobj()
+    saw_idat = False
+    total_out = 0
     pos = 8
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        ctype = data[pos + 4:pos + 8]
-        if pos + 12 + length > len(data):
-            return
-        if ctype == b"IDAT":
-            idat.extend(data[pos + 8:pos + 8 + length])
-        elif ctype == b"IEND":
-            break
-        pos += 12 + length
-    if not idat:
-        return
     try:
-        decomp = zlib.decompressobj()
-        raw = decomp.decompress(bytes(idat), expected + 1)
-        if not decomp.unconsumed_tail:
+        with memoryview(data) as mv:
+            while pos + 8 <= len(data):
+                length = struct.unpack(">I", data[pos:pos + 4])[0]
+                ctype = data[pos + 4:pos + 8]
+                if pos + 12 + length > len(data):
+                    if ctype == b"IDAT" and pos + 8 < len(data):
+                        saw_idat = True
+                        remaining = expected - total_out
+                        out = decomp.decompress(mv[pos + 8:], remaining + 1)
+                        total_out += len(out)
+                        if total_out > expected or decomp.unconsumed_tail:
+                            raise Invalid("PNG decompressed data exceeds declared dimensions")
+                    break
+                if ctype == b"IDAT":
+                    saw_idat = True
+                    remaining = expected - total_out
+                    out = decomp.decompress(mv[pos + 8:pos + 8 + length], remaining + 1)
+                    total_out += len(out)
+                    if total_out > expected or decomp.unconsumed_tail:
+                        raise Invalid("PNG decompressed data exceeds declared dimensions")
+                elif ctype == b"IEND":
+                    break
+                pos += 12 + length
+        if saw_idat and not decomp.unconsumed_tail:
             tail = decomp.flush(16)
-            if tail:
-                raw += tail
+            total_out += len(tail)
     except zlib.error:
         return
-    if len(raw) > expected or decomp.unconsumed_tail:
+    if total_out > expected or decomp.unconsumed_tail:
         raise Invalid("PNG decompressed data exceeds declared dimensions")
 
 
@@ -447,37 +487,49 @@ def _normalize_image_raw(raw, fmt, width, height, plan):
         io = None
 
     if Image is not None:
-        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        bomb_warning = getattr(Image, "DecompressionBombWarning", Warning)
         bomb_errors = tuple(
             cls for cls in (
                 getattr(Image, "DecompressionBombError", None),
-                getattr(Image, "DecompressionBombWarning", None),
+                bomb_warning,
             )
             if isinstance(cls, type) and issubclass(cls, BaseException)
         )
+        had_max_pixels = hasattr(Image, "MAX_IMAGE_PIXELS")
+        prev_max_pixels = getattr(Image, "MAX_IMAGE_PIXELS", None)
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         try:
-            with Image.open(io.BytesIO(raw)) as img:
-                if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
-                    rgba = img.convert("RGBA")
-                    bg = Image.new("RGBA", rgba.size, (240, 240, 240, 255))
-                    rgb = Image.alpha_composite(bg, rgba).convert("RGB")
-                else:
-                    rgb = img.convert("RGB")
-                if rgb.size != (scaled_w, scaled_h):
-                    resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BILINEAR)
-                    rgb = rgb.resize((scaled_w, scaled_h), resample)
-                if (canvas_w, canvas_h) == (scaled_w, scaled_h) and pad_left == 0 and pad_top == 0:
-                    out_img = rgb
-                else:
-                    out_img = Image.new("RGB", (canvas_w, canvas_h), (240, 240, 240))
-                    out_img.paste(rgb, (pad_left, pad_top))
-                buf = io.BytesIO()
-                out_fmt = "JPEG" if fmt == "jpg" else "PNG"
-                save_kwargs = {"quality": 90} if out_fmt == "JPEG" else {"compress_level": 6}
-                out_img.save(buf, format=out_fmt, **save_kwargs)
-                return ("jpg" if out_fmt == "JPEG" else "png"), buf.getvalue()
+            with warnings.catch_warnings():
+                if isinstance(bomb_warning, type) and issubclass(bomb_warning, Warning):
+                    warnings.simplefilter("error", bomb_warning)
+                with Image.open(io.BytesIO(raw)) as img:
+                    if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+                        rgba = img.convert("RGBA")
+                        bg = Image.new("RGBA", rgba.size, (240, 240, 240, 255))
+                        rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+                    else:
+                        rgb = img.convert("RGB")
+                    if rgb.size != (scaled_w, scaled_h):
+                        resampling = getattr(Image, "Resampling", Image)
+                        resample = getattr(resampling, "BICUBIC", None)
+                        if resample is None:
+                            resample = getattr(resampling, "BILINEAR")
+                        rgb = rgb.resize((scaled_w, scaled_h), resample)
+                    if (canvas_w, canvas_h) == (scaled_w, scaled_h) and pad_left == 0 and pad_top == 0:
+                        out_img = rgb
+                    else:
+                        out_img = Image.new("RGB", (canvas_w, canvas_h), (240, 240, 240))
+                        out_img.paste(rgb, (pad_left, pad_top))
+                    buf = io.BytesIO()
+                    out_fmt = "JPEG" if fmt == "jpg" else "PNG"
+                    save_kwargs = {"quality": 90} if out_fmt == "JPEG" else {"compress_level": 6}
+                    out_img.save(buf, format=out_fmt, **save_kwargs)
+                    return ("jpg" if out_fmt == "JPEG" else "png"), buf.getvalue()
         except (OSError, ValueError, SyntaxError, zlib.error, MemoryError, *bomb_errors):
             raise Invalid("Invalid or unsupported image data") from None
+        finally:
+            if had_max_pixels:
+                Image.MAX_IMAGE_PIXELS = prev_max_pixels
 
     # 2. Pure-Python fallback for 8-bit PNGs when Pillow is absent
     if fmt == "png":
@@ -540,24 +592,35 @@ def pixel_box(box, image_meta=None):
     meta = image_meta if isinstance(image_meta, dict) else {}
     canvas_w = float(meta.get("width") or 1000)
     canvas_h = float(meta.get("height") or 1000)
-    orig_w = int(meta.get("original_width") or canvas_w)
-    orig_h = int(meta.get("original_height") or canvas_h)
-    scale = float(meta.get("scale") or 1.0)
+    orig_w = max(1, int(meta.get("original_width") or canvas_w))
+    orig_h = max(1, int(meta.get("original_height") or canvas_h))
+    raw_scale = meta.get("scale")
+    scale = (
+        float(raw_scale)
+        if type(raw_scale) in (int, float) and math.isfinite(raw_scale) and raw_scale > 0
+        else 1.0
+    )
     pad_left = float(meta.get("pad_left") or 0.0)
     pad_top = float(meta.get("pad_top") or 0.0)
 
     def to_orig_x(norm_x):
         px = (float(norm_x) * canvas_w - pad_left) / scale
-        return max(0, min(orig_w, int(round(px))))
+        if math.isnan(px):
+            return 0
+        return int(round(max(0.0, min(float(orig_w), px))))
 
     def to_orig_y(norm_y):
         py = (float(norm_y) * canvas_h - pad_top) / scale
-        return max(0, min(orig_h, int(round(py))))
+        if math.isnan(py):
+            return 0
+        return int(round(max(0.0, min(float(orig_h), py))))
 
-    left_px = to_orig_x(box["left"])
-    right_px = max(left_px + 1, to_orig_x(box["right"]))
-    top_px = to_orig_y(box["top"])
-    bottom_px = max(top_px + 1, to_orig_y(box["bottom"]))
+    left_px = min(to_orig_x(box["left"]), max(0, orig_w - 1))
+    right_px = min(orig_w, max(left_px + 1, to_orig_x(box["right"])))
+    top_px = min(to_orig_y(box["top"]), max(0, orig_h - 1))
+    bottom_px = min(orig_h, max(top_px + 1, to_orig_y(box["bottom"])))
+    center_x = max(0, min(max(0, orig_w - 1), int(round((left_px + right_px) / 2.0))))
+    center_y = max(0, min(max(0, orig_h - 1), int(round((top_px + bottom_px) / 2.0))))
     return {
         "left": left_px,
         "top": top_px,
@@ -565,8 +628,8 @@ def pixel_box(box, image_meta=None):
         "bottom": bottom_px,
         "width": right_px - left_px,
         "height": bottom_px - top_px,
-        "center_x": int(round((left_px + right_px) / 2.0)),
-        "center_y": int(round((top_px + bottom_px) / 2.0)),
+        "center_x": center_x,
+        "center_y": center_y,
     }
 
 
@@ -583,15 +646,63 @@ def validate_image_asset(entry):
     detected_fmt, width, height = inspect_image_bytes(raw)
     norm_fmt = "jpg" if fmt == "jpeg" else fmt
     require(detected_fmt == norm_fmt, "Image format does not match file header")
+
+    raw_orig_w = entry.get("original_width")
+    if raw_orig_w is None:
+        orig_w = width
+    else:
+        require(type(raw_orig_w) is int and 1 <= raw_orig_w <= MAX_IMAGE_DIMENSION, "Invalid image original_width")
+        orig_w = raw_orig_w
+
+    raw_orig_h = entry.get("original_height")
+    if raw_orig_h is None:
+        orig_h = height
+    else:
+        require(type(raw_orig_h) is int and 1 <= raw_orig_h <= MAX_IMAGE_DIMENSION, "Invalid image original_height")
+        orig_h = raw_orig_h
+    require(orig_w * orig_h <= MAX_IMAGE_PIXELS, "Image original dimensions exceed maximum safety bounds")
+
+    raw_scale = entry.get("scale")
+    if raw_scale is None:
+        scale = 1.0
+    else:
+        require(
+            type(raw_scale) in (int, float)
+            and math.isfinite(raw_scale)
+            and (1.0 / MAX_IMAGE_DIMENSION) <= float(raw_scale) <= MAX_IMAGE_DIM,
+            "Invalid image scale",
+        )
+        scale = float(raw_scale)
+
+    raw_pad_left = entry.get("pad_left")
+    if raw_pad_left is None:
+        pad_left = 0
+    else:
+        require(type(raw_pad_left) is int and 0 <= raw_pad_left <= MAX_IMAGE_DIM, "Invalid image pad_left")
+        pad_left = raw_pad_left
+
+    raw_pad_top = entry.get("pad_top")
+    if raw_pad_top is None:
+        pad_top = 0
+    else:
+        require(type(raw_pad_top) is int and 0 <= raw_pad_top <= MAX_IMAGE_DIM, "Invalid image pad_top")
+        pad_top = raw_pad_top
+
+    if "normalized" in entry:
+        require(type(entry["normalized"]) is bool, "Invalid image normalized flag")
+        normalized = entry["normalized"]
+    else:
+        normalized = False
+
     meta = {
         "width": width,
         "height": height,
-        "original_width": int(entry.get("original_width") or width),
-        "original_height": int(entry.get("original_height") or height),
-        "scale": float(entry.get("scale") or 1.0),
-        "pad_left": int(entry.get("pad_left") or 0),
-        "pad_top": int(entry.get("pad_top") or 0),
-        "normalized": bool(entry.get("normalized", False)),
+        "original_width": orig_w,
+        "original_height": orig_h,
+        "scale": scale,
+        "pad_left": pad_left,
+        "pad_top": pad_top,
+        "normalized": normalized,
     }
     return {"type": "image", "format": norm_fmt, "data_base64": b64}, width, height, meta
 
@@ -1031,6 +1142,31 @@ SIGNAGE_BOX_VISIBLE_MIN = 0.50
 _BRAND_SEPARATORS = ",;:&|/+-\u2013\u2014\u00b7\u2022"
 _BRAND_ATTACHED_PUNCT = ",;:"
 _BRAND_EDGE_STRIP = ",;:&|/-\u2013\u2014"
+_BRAND_DELIM_CLOSE_TO_OPEN = {")": "(", "]": "[", "}": "{"}
+_BRAND_BRACKET_EDGE_SEPS = re.escape(_BRAND_EDGE_STRIP + "\u00b7\u2022")
+_BRAND_AFTER_OPEN_SEP_RE = re.compile(r"([(\[{])(?:[\s" + _BRAND_BRACKET_EDGE_SEPS + r"]|\+(?=\s|$))+")
+_BRAND_BEFORE_CLOSE_SEP_RE = re.compile(
+    r"[\s" + _BRAND_BRACKET_EDGE_SEPS + r"]+(?:\+[\s" + _BRAND_BRACKET_EDGE_SEPS + r"]*)*([)\]}])"
+)
+
+
+def _strip_unmatched_delimiters(value):
+    stacks = {"(": [], "[": [], "{": []}
+    drop = set()
+    for idx, ch in enumerate(value):
+        if ch in stacks:
+            stacks[ch].append(idx)
+        elif ch in _BRAND_DELIM_CLOSE_TO_OPEN:
+            opener = _BRAND_DELIM_CLOSE_TO_OPEN[ch]
+            if stacks[opener]:
+                stacks[opener].pop()
+            else:
+                drop.add(idx)
+    for remaining in stacks.values():
+        drop.update(remaining)
+    if not drop:
+        return value
+    return "".join(" " if idx in drop else ch for idx, ch in enumerate(value))
 
 
 def _validate_signage_inputs(gbp_title, suspect_terms):
@@ -1051,7 +1187,7 @@ def _suspect_phrase_pattern(term):
     )
 
 
-def _tidy_brand_residue(raw):
+def _tidy_brand_tokens(raw):
     parts = []
     for token in raw.split():
         if not any(ch.isalnum() for ch in token):
@@ -1079,6 +1215,16 @@ def _tidy_brand_residue(raw):
             rendered += value
         else:
             rendered += (" " if rendered else "") + value
+    return rendered
+
+
+def _tidy_brand_residue(raw):
+    cleaned = _BRAND_AFTER_OPEN_SEP_RE.sub(r"\1 ", raw)
+    cleaned = _BRAND_BEFORE_CLOSE_SEP_RE.sub(r" \1", cleaned)
+    rendered = _tidy_brand_tokens(cleaned)
+    balanced = _strip_unmatched_delimiters(rendered)
+    if balanced != rendered:
+        rendered = _tidy_brand_tokens(balanced)
     return rendered
 
 

@@ -170,9 +170,20 @@ def check(root: Path = ROOT) -> list[str]:
         if path.suffix.lower() in {".png", ".webp"}:
             errors.extend(f"{rel}: {issue}" for issue in image_metadata_issues(path))
             continue
-        if path.suffix not in TEXT_SUFFIXES and path.name not in {"LICENSE", "NOTICE"}:
+        if path.suffix not in TEXT_SUFFIXES and path.name not in {
+            "LICENSE",
+            "NOTICE",
+            ".gitattributes",
+            ".gitignore",
+            ".legends-module",
+            ".legends-router-pin",
+            "CODEOWNERS",
+        }:
             continue
-        text = path.read_text(encoding="utf-8-sig")
+        raw_bytes = path.read_bytes()
+        if b"\r" in raw_bytes:
+            errors.append(f"CRLF or CR line endings in {rel}")
+        text = raw_bytes.decode("utf-8-sig")
         if path.name not in {"check_release.py", "check_wheel.py"}:
             for pattern in FORBIDDEN:
                 if re.search(pattern, text):

@@ -35,4 +35,4 @@ add("disabled-only", "Open settings", "All supplied controls are disabled.", ["O
 if __name__ == "__main__":
     target = Path(__file__).resolve().parents[1]/"legends_jev/data/cases.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(cases, indent=2)+"\n", encoding="utf-8")
+    target.write_text(json.dumps(cases, indent=2)+"\n", encoding="utf-8", newline="\n")

@@ -246,7 +246,7 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(core.Invalid):
             core.inspect_image_bytes(minimal_png_bytes(1600, 600))
         with self.assertRaises(core.Invalid):
-            core.inspect_image_bytes(minimal_png_bytes(400, 400) + b"acTL")
+            core.inspect_image_bytes(minimal_png_bytes(400, 400) + core._png_chunk(b"acTL", struct.pack(">II", 2, 0)))
 
     def test_auto_image_normalization_and_pixel_box_mapping(self):
         # 1. Oversized 1920x1080 desktop screenshot auto-scales to 1568x882
@@ -1586,6 +1586,459 @@ class Stage4HardeningTests(unittest.TestCase):
         # Verify pure-Python RGBA flattening matches (240, 240, 240)
         with Image.open(io.BytesIO(base64.b64decode(fb_rgba["data_base64"]))) as fb_out:
             self.assertEqual(fb_out.getpixel((10, 10)), (240, 240, 240))
+
+
+class Stage4CCarbonPass1Tests(unittest.TestCase):
+    def setUp(self):
+        self.e = materialize(fixture_cases()[0])
+
+    # M1: CWE-409 PNG IDAT bomb check on in-bounds 280..1568 PNGs, streaming, truncated trailing chunks
+    def test_m1_in_bounds_png_50mb_bomb_rejected_across_all_entry_points(self):
+        ihdr = struct.pack(">IIBBBBB", 800, 600, 8, 2, 0, 0, 0)
+        bomb_zlib = zlib.compress(b"\x00" * 50_000_000, level=9)
+        bomb_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", ihdr)
+            + core._png_chunk(b"IDAT", bomb_zlib)
+            + core._png_chunk(b"IEND", b"")
+        )
+        for fn in (
+            lambda: core.inspect_image_bytes(bomb_png),
+            lambda: core.prepare_image_bytes(bomb_png, normalize=True),
+            lambda: core.prepare_image_bytes(bomb_png, normalize=False),
+            lambda: core.validate_image_asset(
+                {"format": "png", "data_base64": base64.b64encode(bomb_png).decode("ascii")}
+            ),
+        ):
+            with self.assertRaises(core.Invalid) as ctx:
+                fn()
+            self.assertIn("exceeds declared dimensions", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bomb_path = Path(tmp) / "bomb.png"
+            bomb_path.write_bytes(bomb_png)
+            with self.assertRaises(core.Invalid):
+                core.load_image_entry(bomb_path, normalize=True)
+            with self.assertRaises(core.Invalid):
+                core.load_image_entry(bomb_path, normalize=False)
+
+        # Split IDAT bomb followed by a truncated trailing chunk must STILL be rejected (break, not return)
+        mid = len(bomb_zlib) // 2
+        truncated_tail_bomb = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", ihdr)
+            + core._png_chunk(b"IDAT", bomb_zlib[:mid])
+            + core._png_chunk(b"IDAT", bomb_zlib[mid:])
+            + struct.pack(">I", 4096)
+            + b"tEXt"
+            + b"truncated"
+        )
+        with self.assertRaises(core.Invalid):
+            core.inspect_image_bytes(truncated_tail_bomb)
+
+        # Truncated IDAT chunk declaring huge length still bounds-checks available bytes
+        truncated_idat_bomb = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", ihdr)
+            + struct.pack(">I", 0xFFFFFFFF)
+            + b"IDAT"
+            + bomb_zlib
+        )
+        with self.assertRaises(core.Invalid):
+            core.inspect_image_bytes(truncated_idat_bomb)
+
+        # Header-only test fixture (zero IDAT chunks) continues to pass
+        self.assertEqual(core.inspect_image_bytes(minimal_png_bytes(800, 600)), ("png", 800, 600))
+
+        # Valid multi-chunk IDAT PNG (including final 4-byte Adler-32 chunk) continues to pass
+        valid_rows = (b"\x00" + bytes((10, 20, 30)) * 400) * 300
+        valid_z = zlib.compress(valid_rows, level=6)
+        valid_multi = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 8, 2, 0, 0, 0))
+            + core._png_chunk(b"IDAT", valid_z[: len(valid_z) // 2])
+            + core._png_chunk(b"IDAT", valid_z[len(valid_z) // 2 : -4])
+            + core._png_chunk(b"IDAT", valid_z[-4:])
+            + core._png_chunk(b"IEND", b"")
+        )
+        self.assertEqual(core.inspect_image_bytes(valid_multi), ("png", 400, 300))
+
+    # M2: Strict metadata validation in validate_image_asset + defense in depth
+    def test_m2_validate_image_asset_rejects_malformed_metadata_before_paid_call(self):
+        b64 = base64.b64encode(minimal_png_bytes(800, 600)).decode("ascii")
+        bad_overrides = [
+            {"scale": "nan"},
+            {"scale": float("nan")},
+            {"scale": "inf"},
+            {"scale": float("inf")},
+            {"scale": float("-inf")},
+            {"scale": 1e-308},
+            {"scale": 0},
+            {"scale": -1.0},
+            {"scale": core.MAX_IMAGE_DIM + 1},
+            {"scale": []},
+            {"scale": True},
+            {"original_width": "abc"},
+            {"original_width": 0},
+            {"original_width": -50},
+            {"original_width": True},
+            {"original_width": 800.5},
+            {"original_width": core.MAX_IMAGE_DIMENSION + 1},
+            {"original_height": "bad"},
+            {"original_height": 0},
+            {"original_height": -1},
+            {"original_height": []},
+            {"original_width": 6000, "original_height": 6000},
+            {"pad_left": "bad"},
+            {"pad_left": -1},
+            {"pad_left": True},
+            {"pad_left": 1.5},
+            {"pad_left": core.MAX_IMAGE_DIM + 1},
+            {"pad_top": "bad"},
+            {"pad_top": -5},
+            {"pad_top": []},
+            {"pad_top": core.MAX_IMAGE_DIM + 1},
+            {"normalized": "true"},
+            {"normalized": 1},
+            {"normalized": None},
+            {"normalized": []},
+        ]
+        for override in bad_overrides:
+            with self.subTest(override=override):
+                entry = {"format": "png", "data_base64": b64, **override}
+                with self.assertRaises(core.Invalid):
+                    core.validate_image_asset(entry)
+                env = copy.deepcopy(self.e)
+                env["evidence"]["kind"] = "optical-image"
+                env["evidence"]["images"] = {"screen": entry}
+                with self.assertRaises(core.Invalid):
+                    core.decide(env, lambda _p: self.fail("provider must not be called"))
+
+        # Valid explicit metadata and omitted/None optional numeric metadata still pass
+        _, w, h, meta = core.validate_image_asset({
+            "format": "png",
+            "data_base64": b64,
+            "original_width": 1920,
+            "original_height": 1080,
+            "scale": 1568 / 1920,
+            "pad_left": 0,
+            "pad_top": 0,
+            "normalized": True,
+        })
+        self.assertEqual((w, h), (800, 600))
+        self.assertEqual((meta["original_width"], meta["original_height"]), (1920, 1080))
+        self.assertTrue(meta["normalized"])
+
+        # Direct pixel_box defense in depth against extreme/non-finite scale
+        pb = core.pixel_box(
+            {"left": 0.25, "top": 0.25, "right": 0.75, "bottom": 0.75},
+            {"width": 800, "height": 600, "scale": 1e-308},
+        )
+        self.assertEqual((pb["left"], pb["right"], pb["top"], pb["bottom"]), (799, 800, 599, 600))
+        pb_nan = core.pixel_box(
+            {"left": 0.25, "top": 0.25, "right": 0.75, "bottom": 0.75},
+            {"width": 800, "height": 600, "scale": float("nan")},
+        )
+        self.assertEqual((pb_nan["left"], pb_nan["right"]), (200, 600))
+
+    # M3: RecursionError, non-finite JSON, and NUL-byte paths
+    def test_m3_nul_byte_paths_recursion_error_and_nonfinite_json(self):
+        # 1. NUL-byte path refusal across all guarded CLI/core surfaces
+        with self.assertRaises(core.Invalid):
+            core.refuse_symlink_tree("bad\x00.json")
+        with self.assertRaises(core.Invalid):
+            core.refuse_symlink_tree(b"bad\x00.json")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "evidence.json"
+            env_file.write_text(json.dumps(self.e), encoding="utf-8")
+            for argv in (
+                ["readiness", "--input", "bad\x00.json"],
+                ["ocr", "--goal", "g", "--image", "main=bad\x00.png"],
+                ["readiness", "--input", str(env_file), "--output", "bad\x00.json"],
+                ["doctor", "--api-key-file", "bad\x00.key"],
+            ):
+                with self.subTest(argv=argv):
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(argv)
+                    self.assertEqual(rc, 1)
+                    out = json.loads(buf.getvalue())
+                    self.assertFalse(out["ok"])
+
+            # 2. Deeply nested JSON (RecursionError) and non-finite JSON in cli.read()
+            deep_file = Path(tmp) / "deep.json"
+            deep_file.write_bytes(b"[" * 5000 + b"]" * 5000)
+            nan_file = Path(tmp) / "nan.json"
+            nan_file.write_bytes(b'{"x": NaN}')
+            inf_file = Path(tmp) / "inf.json"
+            inf_file.write_bytes(b'{"x": Infinity}')
+            for bad_json_file in (deep_file, nan_file, inf_file):
+                with self.subTest(file=bad_json_file.name):
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(["readiness", "--input", str(bad_json_file)])
+                    self.assertEqual(rc, 1)
+                    out = json.loads(buf.getvalue())
+                    self.assertEqual(out, {"ok": False, "error": "Input file is not valid JSON"})
+
+        # 3. Deeply nested JSON (RecursionError) and non-finite JSON in provider.call()
+        for raw_body in (
+            b"[" * 5000 + b"]" * 5000,
+            b'{"models": [NaN]}',
+            b'{"models": [Infinity]}',
+            b'{"models": [-Infinity]}',
+        ):
+            with self.subTest(body_len=len(raw_body)):
+                with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                    os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+                ):
+                    opener.return_value.open.return_value.__enter__.return_value.read.return_value = raw_body
+                    rec = core.decide(self.e, provider.call)
+                self.assertEqual(rec["status"], "operator_fallback")
+                self.assertEqual(rec["reason"], "provider_invalid_json")
+                self.assertNotIn("recursion", json.dumps(rec).lower())
+
+                with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                    os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+                ):
+                    opener.return_value.open.return_value.__enter__.return_value.read.return_value = raw_body
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(["models", "--execute"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(buf.getvalue()), {"ok": False, "error": "provider_invalid_json"})
+
+        # 4. benchmark --execute aborts cleanly on provider RecursionError (provider_invalid_json)
+        from legends_jev.cli import benchmark
+        with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+            os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+        ):
+            opener.return_value.open.return_value.__enter__.return_value.read.return_value = (
+                b"[" * 5000 + b"]" * 5000
+            )
+            bench = benchmark(execute=True, transport=provider.call)
+        self.assertFalse(bench["completed"])
+        self.assertEqual(len(bench["results"]), 1)
+        self.assertEqual(bench["results"][0]["jev"]["reason"], "provider_invalid_json")
+
+    # L1: pixel_box() edge clamp
+    def test_l1_pixel_box_clamps_right_bottom_edges_and_centers(self):
+        edge = core.pixel_box(
+            {"left": 0.9999, "right": 1.0, "top": 0.9999, "bottom": 1.0},
+            {"width": 400, "height": 300},
+        )
+        self.assertEqual(
+            edge,
+            {"left": 399, "top": 299, "right": 400, "bottom": 300, "width": 1, "height": 1, "center_x": 399, "center_y": 299},
+        )
+        padded_meta = {
+            "width": 280,
+            "height": 280,
+            "original_width": 120,
+            "original_height": 80,
+            "scale": 1.0,
+            "pad_left": 80,
+            "pad_top": 100,
+        }
+        right_pad = core.pixel_box({"left": 0.85, "right": 0.95, "top": 0.85, "bottom": 0.95}, padded_meta)
+        self.assertEqual(
+            right_pad,
+            {"left": 119, "top": 79, "right": 120, "bottom": 80, "width": 1, "height": 1, "center_x": 119, "center_y": 79},
+        )
+        left_pad = core.pixel_box({"left": 0.0, "right": 0.1, "top": 0.0, "bottom": 0.1}, padded_meta)
+        self.assertEqual(
+            left_pad,
+            {"left": 0, "top": 0, "right": 1, "bottom": 1, "width": 1, "height": 1, "center_x": 0, "center_y": 0},
+        )
+
+    # L2: --output parent dir preflight before --execute + atomic --overwrite with temp cleanup
+    def test_l2_output_parent_preflight_and_atomic_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / "evidence.json"
+            env_file.write_text(json.dumps(self.e), encoding="utf-8")
+            missing_out = root / "no_such_dir" / "receipt.json"
+
+            # Preflight fails BEFORE any paid --execute call (decide and benchmark)
+            with patch("legends_jev.cli.call", side_effect=AssertionError("paid call must not run")):
+                for argv in (
+                    ["decide", "--input", str(env_file), "--execute", "--output", str(missing_out)],
+                    ["benchmark", "--execute", "--output", str(missing_out)],
+                ):
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(argv)
+                    self.assertEqual(rc, 1)
+                    out = json.loads(buf.getvalue())
+                    self.assertFalse(out["ok"])
+                    self.assertIn("parent directory", out["error"].lower())
+
+            # Atomic --overwrite preserves existing content and cleans temp file on failure
+            out_file = root / "receipt.json"
+            out_file.write_text('{"previous": true}\n', encoding="utf-8")
+            with patch("legends_jev.cli.os.replace", side_effect=OSError("disk full")):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["readiness", "--input", str(env_file), "--output", str(out_file), "--overwrite"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out_file.read_text(encoding="utf-8"), '{"previous": true}\n')
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
+            # Re-check symlink/junction before os.replace cleans temp file and leaves target untouched
+            with patch("legends_jev.cli._is_symlink_or_junction", return_value=True):
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["readiness", "--input", str(env_file), "--output", str(out_file), "--overwrite"])
+            self.assertEqual(rc, 1)
+            self.assertIn("symlink", json.loads(buf.getvalue())["error"].lower())
+            self.assertEqual(out_file.read_text(encoding="utf-8"), '{"previous": true}\n')
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
+            # Successful --overwrite replaces cleanly with LF endings and no leftover temp files
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = main(["readiness", "--input", str(env_file), "--output", str(out_file), "--overwrite"])
+            self.assertEqual(rc, 0)
+            raw_out = out_file.read_bytes()
+            self.assertNotIn(b"\r", raw_out)
+            self.assertTrue(json.loads(raw_out.decode("utf-8"))["input_ready"])
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
+    # L3: read_api_key_file() bounded read (<= 4097 bytes)
+    def test_l3_read_api_key_file_bounded_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            big_key = Path(tmp) / "huge.key"
+            big_key.write_bytes(b"a" * 50_000)
+            read_sizes = []
+            orig_open = Path.open
+
+            def spy_open(self_path, *args, **kwargs):
+                stream = orig_open(self_path, *args, **kwargs)
+                orig_read = stream.read
+
+                class BoundedSpy:
+                    def __enter__(self_inner):
+                        stream.__enter__()
+                        return self_inner
+
+                    def __exit__(self_inner, *exc):
+                        return stream.__exit__(*exc)
+
+                    def read(self_inner, size=-1):
+                        read_sizes.append(size)
+                        return orig_read(size)
+
+                return BoundedSpy()
+
+            with patch.object(Path, "open", spy_open):
+                with self.assertRaises(RuntimeError) as ctx:
+                    provider.read_api_key_file(big_key)
+            self.assertEqual(str(ctx.exception), "api_key_file_too_large")
+            self.assertEqual(read_sizes, [4097])
+
+    # L4: derive_core_brand() strips unmatched delimiters and adjacent punctuation
+    def test_l4_derive_core_brand_strips_unmatched_delimiters(self):
+        derive = core.derive_core_brand
+        self.assertEqual(derive("Apex Plumbing (24/7 Emergency)", ["Emergency"]), "Apex Plumbing 24/7")
+        self.assertEqual(derive("Apex Plumbing (24/7 Emergency)", ["24/7"]), "Apex Plumbing Emergency")
+        self.assertEqual(derive("Apex Plumbing (24/7, Emergency)", ["24/7"]), "Apex Plumbing Emergency")
+        self.assertEqual(derive("Apex Plumbing (24/7, Emergency)", ["Emergency"]), "Apex Plumbing 24/7")
+        self.assertEqual(derive("Apex Plumbing [24/7 | Emergency]", ["24/7"]), "Apex Plumbing Emergency")
+        self.assertEqual(derive("Apex Plumbing {24/7; Emergency}", ["Emergency"]), "Apex Plumbing 24/7")
+        self.assertEqual(derive("Apex Plumbing (Downtown) Emergency", ["Emergency"]), "Apex Plumbing (Downtown)")
+
+    # L5 + N1: Image.MAX_IMAGE_PIXELS restored, DecompressionBombWarning escalated, no BILINEAR DeprecationWarning
+    def test_l5_n1_pillow_max_pixels_restore_bomb_warning_and_resampling(self):
+        import warnings
+        from PIL import Image
+
+        orig_limit = Image.MAX_IMAGE_PIXELS
+        sentinel_limit = 12_345_678
+        Image.MAX_IMAGE_PIXELS = sentinel_limit
+        try:
+            raw_1080p = valid_rgb_png_bytes(1920, 1080)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                entry = core.prepare_image_bytes(raw_1080p, normalize=True)
+            self.assertTrue(entry["normalized"])
+            self.assertEqual(Image.MAX_IMAGE_PIXELS, sentinel_limit)
+            dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            self.assertEqual(dep_warnings, [])
+
+            # Emitting DecompressionBombWarning during Image.open fails closed as Invalid and restores limit
+            def warn_open(_bio):
+                warnings.warn("synthetic bomb warning", Image.DecompressionBombWarning)
+                raise AssertionError("warning should have escalated to error")
+
+            with patch.object(Image, "open", side_effect=warn_open):
+                with self.assertRaises(core.Invalid):
+                    core._normalize_image_raw(
+                        b"\xff\xd8\xff\xd9", "jpg", 1920, 1080, core.compute_normalization_plan(1920, 1080)
+                    )
+            self.assertEqual(Image.MAX_IMAGE_PIXELS, sentinel_limit)
+        finally:
+            Image.MAX_IMAGE_PIXELS = orig_limit
+
+    # L6: check_release.py detects raw CR/CRLF bytes in text files
+    def test_l6_check_release_flags_raw_cr_bytes(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "check_release.py"
+        spec = importlib.util.spec_from_file_location("check_release_under_test", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json = Path(tmp) / "cases.json"
+            bad_json.write_bytes(b"{\r\n}\r\n")
+            issues = mod.check(Path(tmp))
+        self.assertTrue(any("CRLF or CR line endings" in issue and "cases.json" in issue for issue in issues))
+
+    # N2: acTL checked by PNG chunk walk (not raw 4096-byte scan)
+    def test_n2_png_actl_chunk_walk_past_4kb_and_no_idat_false_positive(self):
+        ihdr = struct.pack(">IIBBBBB", 400, 300, 8, 2, 0, 0, 0)
+        # APNG with acTL placed after a 6 KB iCCP chunk must be rejected
+        apng_after_iccp = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", ihdr)
+            + core._png_chunk(b"iCCP", b"\x00" * 6000)
+            + core._png_chunk(b"acTL", struct.pack(">II", 2, 0))
+            + core._png_chunk(b"IEND", b"")
+        )
+        with self.assertRaises(core.Invalid) as ctx:
+            core.inspect_image_bytes(apng_after_iccp)
+        self.assertIn("Animated PNG", str(ctx.exception))
+
+        # Still PNG containing literal b"acTL" bytes inside a non-acTL chunk payload must pass
+        still_with_actl_payload = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", ihdr)
+            + core._png_chunk(b"tEXt", b"note\x00contains acTL bytes")
+            + core._png_chunk(b"IEND", b"")
+        )
+        self.assertEqual(core.inspect_image_bytes(still_with_actl_payload), ("png", 400, 300))
+
+    # N4: _check_long_context fails closed when inspect.signature raises (TypeError, ValueError)
+    def test_n4_check_long_context_fails_closed_on_uninspectable_transport(self):
+        class UninspectableTransport:
+            def __call__(self, payload, *, long_context=False):
+                return response(payload)
+
+        transport = UninspectableTransport()
+        with patch.object(core.inspect, "signature", side_effect=ValueError("no signature")):
+            with self.assertRaises(core.Invalid) as ctx:
+                core.decide(self.e, transport, long_context=True)
+            self.assertIn("long_context", str(ctx.exception))
+
+            # Explicit declaration permits uninspectable transport
+            transport.supports_long_context = True
+            res = core.decide(self.e, transport, long_context=True)
+            self.assertEqual(res["status"], "suggestion")
+            self.assertTrue(res["long_context"])
+
+        # C builtin without long_context support fails closed
+        with self.assertRaises(core.Invalid):
+            core.decide(self.e, len, long_context=True)
 
 
 if __name__ == "__main__":

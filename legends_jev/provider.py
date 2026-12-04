@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import urllib.error
 import urllib.request
-from .core import IMAGES_HEADER, LONG_CONTEXT_HEADER, Invalid, encoded, refuse_symlink_tree
+from .core import IMAGES_HEADER, LONG_CONTEXT_HEADER, Invalid, _reject_nonfinite, encoded, refuse_symlink_tree
 
 API = "https://api.typesafe.ai/v1/"
 _API_KEY_RE = re.compile(r"^[\x21-\x7e]{1,512}$")
@@ -22,7 +22,8 @@ def read_api_key_file(path):
     if not target.is_file():
         raise RuntimeError("api_key_file_missing")
     try:
-        raw = target.read_bytes()
+        with target.open("rb") as stream:
+            raw = stream.read(4097)
     except OSError:
         raise RuntimeError("api_key_file_unreadable") from None
     if len(raw) > 4096:
@@ -91,10 +92,10 @@ def call(payload=None, *, api_key_file=None, long_context=False):
             body = response.read(1000001)
         if len(body) > 1000000:
             raise RuntimeError("response_too_large")
-        return json.loads(body)
+        return json.loads(body, parse_constant=_reject_nonfinite)
     except urllib.error.HTTPError as exc:
         raise RuntimeError("provider_http_" + str(exc.code)) from None
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         raise RuntimeError("provider_network_or_timeout") from None
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         raise RuntimeError("provider_invalid_json") from None
