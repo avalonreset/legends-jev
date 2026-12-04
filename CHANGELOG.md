@@ -12,6 +12,10 @@
   - Logo-only marks without readable lettering abstain to operator review. The paired street-view questions are unchanged.
 - Add explicit opt-in `262k` long-context support via `--long-context` (`preview`, `decide`, `ocr`, `signage`) and `long_context=False` in `provider.call()`, `provider.request_headers()`, `core.decide()`, `core.inspect_ocr()`, and `core.inspect_signage()`. Attaches `TypeSafe-Danger-Zone-Long-Context: true` only when explicitly requested, keeping TypeSafe's default `64k/32k` context limits and unchanged default receipt shapes otherwise, and surfacing an explicit latency/accuracy/cost warning in previews and opt-in receipts.
 - Bound runtime dependency to `Pillow>=10.0.0,<14` (covering live Pillow `13.0.0`) across `pyproject.toml`, CI, and notices, and refresh `docs/UPSTREAM.md` verification to `2026-12-03` (`jev-1.14.0` parity and rationale for keeping stdlib `urllib` over `typesafe-sdk 0.7.6`).
+- Hardening & performance fixes:
+  - Harden `refuse_symlink_tree()` across `--output`, `--api-key-file`, `--input`, and `--image` to reject Windows NTFS directory junctions (`os.path.isjunction` on Python 3.12+ and `os.lstat` reparse-tag fallback on Python 3.11 without false-positiving cloud placeholder tags), walk ancestors above CWD for relative paths, and check unnormalized `..` traversal components before lexical collapse.
+  - Prefer Pillow C-accelerated `BICUBIC` resampling (with RGBA/transparency flattening onto `(240, 240, 240)` and PNG IDAT decompression-bomb bounds checking) ahead of the pure-Python 8-bit PNG fallback in `_normalize_image_raw()`.
+  - Initialize `best_streetview` to `"none"` on unexecuted `inspect_signage()` `operator_fallback` receipts (matching `best_image`) and populate it only after a validated provider response.
 - Compatibility: `decide`, `direct`, `preview`, `readiness`, `ocr`, `models`, and `benchmark` keep their default schemas, rubrics, thresholds and output shapes. Pillow stays the only runtime dependency.
 
 ## 0.2.7 - 2026-12-02

@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import time
 import zlib
@@ -41,18 +42,83 @@ _MACOS_SYSTEM_SYMLINKS = {
     Path("/private/tmp"),
     Path("/private/etc"),
 }
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_WINDOWS_LINK_REPARSE_TAGS = frozenset((_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK))
 
 
 class Invalid(ValueError):
     pass
 
 
+def _is_symlink_or_junction(p: Path) -> bool:
+    if p.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(p):
+                return True
+        except (OSError, ValueError):
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(p)
+        except (OSError, ValueError):
+            return False
+        tag = getattr(st, "st_reparse_tag", 0)
+        if tag in _WINDOWS_LINK_REPARSE_TAGS:
+            return True
+        if tag == 0 and bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+    return False
+
+
 def refuse_symlink_tree(path, error_cls=Invalid, message="Path cannot be a symlink"):
-    target = Path(path)
-    if target.is_symlink():
+    raw_str = os.fspath(path)
+    raw = Path(raw_str)
+    if raw.drive and raw.root:
+        base = Path(raw.anchor)
+        tail_parts = raw.parts[1:]
+    elif raw.root:
+        base = Path(os.path.abspath(raw.root))
+        tail_parts = raw.parts[1:]
+    elif raw.drive:
+        base = Path(os.path.abspath(raw.drive))
+        tail_parts = raw.parts[1:]
+    else:
+        base = Path(os.path.abspath("."))
+        tail_parts = raw.parts
+
+    # Walk unnormalized components before lexical '..' collapse so paths like
+    # 'junction/../file' or CWD-inside-junction + '../file' cannot hide a link.
+    if not tail_parts:
+        if _is_symlink_or_junction(base):
+            raise error_cls(message)
+    elif base not in _MACOS_SYSTEM_SYMLINKS and _is_symlink_or_junction(base):
+        raise error_cls(message)
+    for parent in base.parents:
+        if parent not in _MACOS_SYSTEM_SYMLINKS and _is_symlink_or_junction(parent):
+            raise error_cls(message)
+
+    cur = base
+    last_idx = len(tail_parts) - 1
+    for idx, part in enumerate(tail_parts):
+        if part in ("", "."):
+            continue
+        cur = cur.parent if part == ".." else (cur / part)
+        if idx == last_idx:
+            if _is_symlink_or_junction(cur):
+                raise error_cls(message)
+        elif cur not in _MACOS_SYSTEM_SYMLINKS and _is_symlink_or_junction(cur):
+            raise error_cls(message)
+
+    target = Path(os.path.abspath(raw_str))
+    if _is_symlink_or_junction(target):
         raise error_cls(message)
     for parent in target.parents:
-        if parent.is_symlink() and parent not in _MACOS_SYSTEM_SYMLINKS:
+        if parent not in _MACOS_SYSTEM_SYMLINKS and _is_symlink_or_junction(parent):
             raise error_cls(message)
     return target
 
@@ -300,6 +366,67 @@ def compute_normalization_plan(width, height):
     }
 
 
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def _check_png_idat_bounds(data):
+    """Reject PNGs whose IDAT zlib stream expands beyond declared IHDR dimensions (CWE-409)."""
+    if len(data) < 29 or not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
+        return
+    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data[16:29])
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if (
+        channels is None
+        or bit_depth not in (1, 2, 4, 8, 16)
+        or comp != 0
+        or filt != 0
+        or interlace not in (0, 1)
+    ):
+        return
+    if interlace == 0:
+        expected = height * (1 + (width * channels * bit_depth + 7) // 8)
+    else:
+        expected = 0
+        for x0, y0, dx, dy in _ADAM7_PASSES:
+            pw = (width - x0 + dx - 1) // dx if width > x0 else 0
+            ph = (height - y0 + dy - 1) // dy if height > y0 else 0
+            if pw > 0 and ph > 0:
+                expected += ph * (1 + (pw * channels * bit_depth + 7) // 8)
+    idat = bytearray()
+    pos = 8
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        if pos + 12 + length > len(data):
+            return
+        if ctype == b"IDAT":
+            idat.extend(data[pos + 8:pos + 8 + length])
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+    if not idat:
+        return
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(bytes(idat), expected + 1)
+        if not decomp.unconsumed_tail:
+            tail = decomp.flush(16)
+            if tail:
+                raw += tail
+    except zlib.error:
+        return
+    if len(raw) > expected or decomp.unconsumed_tail:
+        raise Invalid("PNG decompressed data exceeds declared dimensions")
+
+
 def _normalize_image_raw(raw, fmt, width, height, plan):
     scaled_w = plan["scaled_width"]
     scaled_h = plan["scaled_height"]
@@ -308,7 +435,51 @@ def _normalize_image_raw(raw, fmt, width, height, plan):
     pad_left = plan["pad_left"]
     pad_top = plan["pad_top"]
 
-    # 1. Pure-Python fast path for 8-bit PNGs
+    if fmt == "png":
+        _check_png_idat_bounds(raw)
+
+    # 1. Pillow (PIL) primary path (C-accelerated BICUBIC resampling + alpha flattening)
+    try:
+        import io
+        from PIL import Image  # type: ignore
+    except ImportError:
+        Image = None
+        io = None
+
+    if Image is not None:
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        bomb_errors = tuple(
+            cls for cls in (
+                getattr(Image, "DecompressionBombError", None),
+                getattr(Image, "DecompressionBombWarning", None),
+            )
+            if isinstance(cls, type) and issubclass(cls, BaseException)
+        )
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (240, 240, 240, 255))
+                    rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    rgb = img.convert("RGB")
+                if rgb.size != (scaled_w, scaled_h):
+                    resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BILINEAR)
+                    rgb = rgb.resize((scaled_w, scaled_h), resample)
+                if (canvas_w, canvas_h) == (scaled_w, scaled_h) and pad_left == 0 and pad_top == 0:
+                    out_img = rgb
+                else:
+                    out_img = Image.new("RGB", (canvas_w, canvas_h), (240, 240, 240))
+                    out_img.paste(rgb, (pad_left, pad_top))
+                buf = io.BytesIO()
+                out_fmt = "JPEG" if fmt == "jpg" else "PNG"
+                save_kwargs = {"quality": 90} if out_fmt == "JPEG" else {"compress_level": 6}
+                out_img.save(buf, format=out_fmt, **save_kwargs)
+                return ("jpg" if out_fmt == "JPEG" else "png"), buf.getvalue()
+        except (OSError, ValueError, SyntaxError, zlib.error, MemoryError, *bomb_errors):
+            raise Invalid("Invalid or unsupported image data") from None
+
+    # 2. Pure-Python fallback for 8-bit PNGs when Pillow is absent
     if fmt == "png":
         decoded = _decode_simple_png_rgb(raw)
         if decoded is not None:
@@ -326,36 +497,6 @@ def _normalize_image_raw(raw, fmt, width, height, plan):
                     mid[dx * 3:dx * 3 + 3] = src_row[sx3:sx3 + 3]
                 out_rows[pad_top + dy] = left_pad_bytes + bytes(mid) + right_pad_bytes
             return "png", _encode_rgb_png(canvas_w, canvas_h, out_rows)
-
-    # 2. Pillow (PIL) path
-    try:
-        import io
-        from PIL import Image  # type: ignore
-        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-        bomb_errors = tuple(
-            cls for cls in (
-                getattr(Image, "DecompressionBombError", None),
-                getattr(Image, "DecompressionBombWarning", None),
-            )
-            if isinstance(cls, type) and issubclass(cls, BaseException)
-        )
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                rgb = img.convert("RGB")
-                if (scaled_w, scaled_h) != (width, height):
-                    resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BILINEAR)
-                    rgb = rgb.resize((scaled_w, scaled_h), resample)
-                canvas = Image.new("RGB", (canvas_w, canvas_h), (240, 240, 240))
-                canvas.paste(rgb, (pad_left, pad_top))
-                buf = io.BytesIO()
-                out_fmt = "JPEG" if fmt == "jpg" else "PNG"
-                save_kwargs = {"quality": 90} if out_fmt == "JPEG" else {"optimize": True}
-                canvas.save(buf, format=out_fmt, **save_kwargs)
-                return ("jpg" if out_fmt == "JPEG" else "png"), buf.getvalue()
-        except (OSError, ValueError, SyntaxError, zlib.error, MemoryError, *bomb_errors):
-            raise Invalid("Invalid or unsupported image data") from None
-    except ImportError:
-        pass
 
     raise Invalid(
         f"Image dimensions {width}x{height} are outside {MIN_IMAGE_DIM}..{MAX_IMAGE_DIM} and could not be normalized"
@@ -1091,7 +1232,7 @@ def inspect_signage(gbp_title, suspect_terms, images, transport, core_brand=None
         "verdict": "obstructed_or_no_sign",
         "verdict_confidence": None,
         "best_image": "none",
-        "best_streetview": sv_labels[0] if len(sv_labels) == 1 else "none",
+        "best_streetview": "none",
         "sign_visible": None,
         "physical_sign_visible": None,
         "core_brand_shown": None,

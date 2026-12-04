@@ -5,8 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import struct
+import sys
 import tempfile
+import types
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -793,6 +796,8 @@ class SignageV2Tests(unittest.TestCase):
         self.assertEqual(res["schema"], "legends-jev/signage-receipt-v2")
         self.assertEqual(res["verdict"], "obstructed_or_no_sign")
         self.assertIsNone(res["verdict_confidence"])
+        self.assertEqual(res["best_image"], "none")
+        self.assertEqual(res["best_streetview"], "none")
         self.assertIsNone(res["core_brand_shown"])
         self.assertIsNone(res["sign_box"])
         self.assertEqual(res["core_brand"], "DeSano")
@@ -829,6 +834,45 @@ class SignageV2Tests(unittest.TestCase):
         bad_verdict = core.inspect_signage(self.TITLE, self.TERMS, self.images,
                                            lambda p: signage_response(p, verdict="supports_full_title") | {"model": "jev-latest"})
         self._assert_clean_fallback(bad_verdict)
+
+    def test_unexecuted_single_streetview_fallback_keeps_best_streetview_none(self):
+        sv_images = {"streetview": signage_image()}
+        with patch.dict(os.environ, {}, clear=True):
+            missing = core.inspect_signage(self.TITLE, self.TERMS, sv_images, provider.call)
+        self.assertEqual(missing["status"], "operator_fallback")
+        self.assertEqual(missing["reason"], "credential_not_provisioned")
+        self.assertFalse(missing["provider_called"])
+        self.assertEqual(missing["best_image"], "none")
+        self.assertEqual(missing["best_streetview"], "none")
+
+        with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+            os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+        ):
+            opener.return_value.open.side_effect = urllib.error.HTTPError("https://secret", 500, "secret", {}, None)
+            http_err = core.inspect_signage(self.TITLE, self.TERMS, sv_images, provider.call)
+        self.assertEqual(http_err["status"], "operator_fallback")
+        self.assertEqual(http_err["best_image"], "none")
+        self.assertEqual(http_err["best_streetview"], "none")
+
+        malformed = core.inspect_signage(
+            self.TITLE, self.TERMS, sv_images, lambda p: signage_response(p, drop=("core_brand_shown",))
+        )
+        self.assertEqual(malformed["status"], "operator_fallback")
+        self.assertEqual(malformed["best_image"], "none")
+        self.assertEqual(malformed["best_streetview"], "none")
+
+        validated = core.inspect_signage(self.TITLE, self.TERMS, sv_images, signage_response)
+        self.assertEqual(validated["status"], "suggestion")
+        self.assertTrue(validated["provider_called"])
+        self.assertEqual(validated["best_image"], "streetview")
+        self.assertEqual(validated["best_streetview"], "streetview")
+
+        sv_and_logo = {"streetview": signage_image(), "logo": signage_image()}
+        validated_logo = core.inspect_signage(
+            self.TITLE, self.TERMS, sv_and_logo, lambda p: signage_response(p, best="logo")
+        )
+        self.assertEqual(validated_logo["best_image"], "logo")
+        self.assertEqual(validated_logo["best_streetview"], "streetview")
 
     # CLI surface
     def test_cli_signage_preview_core_brand_flag_and_refusal(self):
@@ -1277,6 +1321,271 @@ class LongContextTests(unittest.TestCase):
             self.assertTrue(dec_out["long_context"])
             self.assertEqual(self._header(captured_dec[0], core.LONG_CONTEXT_HEADER), "true")
             self.assertIsNone(self._header(captured_dec[0], core.IMAGES_HEADER))
+
+
+class Stage4HardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.e = materialize(fixture_cases()[0])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS junction regression test")
+    def test_windows_ntfs_junction_refused_across_all_io_surfaces_and_relative_paths(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            nested_dir = real_dir / "nested"
+            safe_dir = root / "safe"
+            nested_dir.mkdir(parents=True)
+            safe_dir.mkdir()
+
+            env_file = real_dir / "evidence.json"
+            env_file.write_text(json.dumps(self.e), encoding="utf-8")
+            key_file = real_dir / "typesafe.key"
+            key_file.write_text("ts-junction-secret\n", encoding="utf-8")
+            img_file = real_dir / "screen.png"
+            img_file.write_bytes(valid_rgb_png_bytes(400, 300))
+            nested_env = nested_dir / "nested.json"
+            nested_env.write_text(json.dumps(self.e), encoding="utf-8")
+
+            junc_dir = root / "junc"
+            _winapi.CreateJunction(str(real_dir), str(junc_dir))
+            orig_cwd = os.getcwd()
+            try:
+                # Direct junction and all four guarded I/O surfaces fail closed
+                with self.assertRaises(core.Invalid):
+                    core.refuse_symlink_tree(junc_dir)
+                with self.assertRaises(core.Invalid):
+                    core.refuse_symlink_tree(junc_dir / "evidence.json")
+                with self.assertRaises(RuntimeError) as ctx:
+                    provider.read_api_key_file(junc_dir / "typesafe.key")
+                self.assertEqual(str(ctx.exception), "api_key_file_symlink_refused")
+                with self.assertRaises(core.Invalid):
+                    core.load_image_entry(junc_dir / "screen.png")
+
+                # 1. --output through junction
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["readiness", "--input", str(env_file), "--output", str(junc_dir / "via_junc.json")])
+                self.assertEqual(rc, 1)
+                self.assertIn("symlink", json.loads(buf.getvalue())["error"].lower())
+                self.assertFalse((real_dir / "via_junc.json").exists())
+
+                # 2. --api-key-file through junction
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["doctor", "--api-key-file", str(junc_dir / "typesafe.key")])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(buf.getvalue())["error"], "api_key_file_symlink_refused")
+
+                # 3. --input through junction
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["readiness", "--input", str(junc_dir / "evidence.json")])
+                self.assertEqual(rc, 1)
+                self.assertIn("symlink", json.loads(buf.getvalue())["error"].lower())
+
+                # 4. --image through junction
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = main(["ocr", "--goal", "Check", "--image", f"screen={junc_dir / 'screen.png'}"])
+                self.assertEqual(rc, 1)
+                self.assertIn("symlink", json.loads(buf.getvalue())["error"].lower())
+
+                # 5. Unnormalized '..' traversal stepping through junction before lexical collapse
+                with self.assertRaises(core.Invalid):
+                    core.refuse_symlink_tree(junc_dir / ".." / "real" / "evidence.json")
+                os.chdir(root)
+                with self.assertRaises(core.Invalid):
+                    core.refuse_symlink_tree(os.path.join("junc", "..", "real", "evidence.json"))
+                with self.assertRaises(core.Invalid):
+                    core.refuse_symlink_tree(os.path.join("junc", "evidence.json"))
+
+                # 6. Relative paths when CWD is the junction itself (including '..' escape out of CWD)
+                os.chdir(junc_dir)
+                for rel in ("evidence.json", ".", os.path.join("..", "real", "evidence.json")):
+                    with self.subTest(rel_in_junc=rel), self.assertRaises(core.Invalid):
+                        core.refuse_symlink_tree(rel)
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(main(["readiness", "--input", "evidence.json"]), 1)
+                    self.assertEqual(main(["doctor", "--api-key-file", "typesafe.key"]), 1)
+                    self.assertEqual(main(["ocr", "--goal", "Check", "--image", "screen=screen.png"]), 1)
+                    self.assertEqual(
+                        main(["readiness", "--input", str(env_file), "--output", "rel_out.json"]), 1
+                    )
+                self.assertFalse((real_dir / "rel_out.json").exists())
+
+                # 7. Relative paths when CWD is a real subdirectory BELOW a junction ancestor
+                os.chdir(junc_dir / "nested")
+                with self.assertRaises(core.Invalid):
+                    core.refuse_symlink_tree("nested.json")
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(main(["readiness", "--input", "nested.json"]), 1)
+
+                # 8. Python 3.11 lstat fallback detects real NTFS junction even when os.path.isjunction is absent
+                os.chdir(root)
+                with patch.object(os.path, "isjunction", None, create=True):
+                    self.assertTrue(core._is_symlink_or_junction(junc_dir))
+                    with self.assertRaises(core.Invalid):
+                        core.refuse_symlink_tree(junc_dir / "evidence.json")
+
+                # 9. Clean relative '..' traversal with no symlink/junction succeeds
+                os.chdir(safe_dir)
+                resolved_clean = core.refuse_symlink_tree(os.path.join("..", "real", "evidence.json"))
+                self.assertEqual(resolved_clean, Path(os.path.abspath(env_file)))
+            finally:
+                os.chdir(orig_cwd)
+                if junc_dir.exists():
+                    os.rmdir(junc_dir)
+
+    def test_windows_py311_reparse_fallback_and_unnormalized_traversal_cross_platform(self):
+        dummy = Path("dummy_node")
+        # Python 3.11 Windows fallback: mount-point & symlink reparse tags refuse; OneDrive cloud tag allowed
+        cases = [
+            ("mount_point_tag", 0xA0000003, 0x0410, True),
+            ("symlink_tag", 0xA000000C, 0x0410, True),
+            ("zero_tag_reparse_attr", 0, 0x0400, True),
+            ("onedrive_cloud_placeholder", 0x9000001A, 0x0420, False),
+            ("appexeclink_tag", 0x8000001B, 0x0420, False),
+            ("normal_directory", 0, 0x0010, False),
+        ]
+        for label, tag, attrs, expected in cases:
+            with self.subTest(case=label):
+                fake_stat = types.SimpleNamespace(
+                    st_mode=stat.S_IFDIR,
+                    st_reparse_tag=tag,
+                    st_file_attributes=attrs,
+                )
+                with patch.object(core.os, "name", "nt"), patch.object(
+                    core.os.path, "isjunction", None, create=True
+                ), patch.object(Path, "is_symlink", return_value=False), patch.object(
+                    core.os, "lstat", return_value=fake_stat
+                ):
+                    self.assertIs(core._is_symlink_or_junction(dummy), expected)
+
+        with patch.object(core.os, "name", "nt"), patch.object(
+            core.os.path, "isjunction", None, create=True
+        ), patch.object(Path, "is_symlink", return_value=False), patch.object(
+            core.os, "lstat", side_effect=FileNotFoundError
+        ):
+            self.assertFalse(core._is_symlink_or_junction(dummy))
+
+        # Cross-platform unnormalized '..' traversal and relative ancestor check via mocked link predicate
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.abspath(tmp))
+            fake_link = root / "link_dir"
+            fake_link.mkdir()
+            sub = fake_link / "sub"
+            sub.mkdir()
+            real_dir = root / "real"
+            real_dir.mkdir()
+            target_file = real_dir / "file.json"
+            target_file.write_text("{}", encoding="utf-8")
+
+            def is_fake_link(p):
+                return Path(os.path.abspath(os.fspath(p))) == fake_link
+
+            orig_cwd = os.getcwd()
+            try:
+                with patch.object(core, "_is_symlink_or_junction", side_effect=is_fake_link):
+                    # Traversal through link_dir collapsed by '..'
+                    with self.assertRaises(core.Invalid):
+                        core.refuse_symlink_tree(fake_link / ".." / "real" / "file.json")
+                    # Relative path when CWD is below fake_link (ancestor above CWD)
+                    os.chdir(sub)
+                    with self.assertRaises(core.Invalid):
+                        core.refuse_symlink_tree("nested.json")
+                    # Relative path when CWD is fake_link itself with '..'
+                    os.chdir(fake_link)
+                    with self.assertRaises(core.Invalid):
+                        core.refuse_symlink_tree(os.path.join("..", "real", "file.json"))
+                    # Clean relative '..' from real_dir
+                    os.chdir(real_dir)
+                    clean = core.refuse_symlink_tree(os.path.join("..", "real", "file.json"))
+                    self.assertEqual(clean, target_file)
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_png_normalization_prefers_pillow_and_retains_pure_python_fallback(self):
+        from PIL import Image
+
+        # Build 1920x1080 RGB PNG, 1920x1080 RGBA PNG (with transparent corner + opaque patch), and 120x80 crop
+        rgb_1080p = valid_rgb_png_bytes(1920, 1080, color=(45, 95, 165))
+        crop_120x80 = valid_rgb_png_bytes(120, 80, color=(30, 140, 70))
+
+        rgba_img = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+        rgba_img.paste((34, 150, 70, 255), (1360, 790, 1740, 900))
+        rgba_buf = io.BytesIO()
+        rgba_img.save(rgba_buf, format="PNG")
+        rgba_1080p = rgba_buf.getvalue()
+
+        # 1. With PIL installed, Pillow path runs FIRST and pure-Python decoder is NOT called
+        with patch.object(core, "_decode_simple_png_rgb", side_effect=AssertionError("pure-Python should not run")):
+            entry_rgb = core.prepare_image_bytes(rgb_1080p, normalize=True)
+            self.assertTrue(entry_rgb["normalized"])
+            self.assertEqual((entry_rgb["width"], entry_rgb["height"]), (1568, 882))
+            px = core.pixel_box(
+                {
+                    "left": 1360 / 1920,
+                    "top": 790 / 1080,
+                    "right": 1740 / 1920,
+                    "bottom": 900 / 1080,
+                },
+                entry_rgb,
+            )
+            self.assertEqual((px["left"], px["top"], px["right"], px["bottom"]), (1360, 790, 1740, 900))
+            self.assertEqual((px["center_x"], px["center_y"]), (1550, 845))
+
+            entry_rgba = core.prepare_image_bytes(rgba_1080p, normalize=True)
+            self.assertTrue(entry_rgba["normalized"])
+            self.assertEqual((entry_rgba["width"], entry_rgba["height"]), (1568, 882))
+            with Image.open(io.BytesIO(base64.b64decode(entry_rgba["data_base64"]))) as out_rgba:
+                self.assertEqual(out_rgba.mode, "RGB")
+                # Transparent corner flattened onto neutral (240, 240, 240), not black (0, 0, 0)
+                self.assertEqual(out_rgba.getpixel((10, 10)), (240, 240, 240))
+                # Opaque green button interior preserved
+                r, g, b = out_rgba.getpixel((int(1550 * 1568 / 1920), int(845 * 882 / 1080)))
+                self.assertTrue(abs(r - 34) <= 2 and abs(g - 150) <= 2 and abs(b - 70) <= 2)
+
+            entry_crop = core.prepare_image_bytes(crop_120x80, normalize=True)
+            self.assertTrue(entry_crop["normalized"])
+            self.assertEqual((entry_crop["width"], entry_crop["height"]), (280, 280))
+            self.assertEqual((entry_crop["pad_left"], entry_crop["pad_top"]), (80, 100))
+            with Image.open(io.BytesIO(base64.b64decode(entry_crop["data_base64"]))) as out_crop:
+                self.assertEqual(out_crop.getpixel((5, 5)), (240, 240, 240))
+                self.assertEqual(out_crop.getpixel((140, 140)), (30, 140, 70))
+            px_crop = core.pixel_box(
+                {"left": 80 / 280, "top": 100 / 280, "right": 200 / 280, "bottom": 180 / 280},
+                entry_crop,
+            )
+            self.assertEqual((px_crop["left"], px_crop["top"], px_crop["right"], px_crop["bottom"]), (0, 0, 120, 80))
+
+        jbuf = io.BytesIO()
+        Image.new("RGB", (1920, 1080), (60, 120, 180)).save(jbuf, format="JPEG", quality=85)
+        jpeg_1080p = jbuf.getvalue()
+
+        # 2. When PIL is absent, pure-Python 8-bit PNG fallback still works cleanly
+        with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            fb_rgb = core.prepare_image_bytes(rgb_1080p, normalize=True)
+            self.assertTrue(fb_rgb["normalized"])
+            self.assertEqual((fb_rgb["width"], fb_rgb["height"]), (1568, 882))
+
+            fb_rgba = core.prepare_image_bytes(rgba_1080p, normalize=True)
+            self.assertTrue(fb_rgba["normalized"])
+            self.assertEqual((fb_rgba["width"], fb_rgba["height"]), (1568, 882))
+
+            fb_crop = core.prepare_image_bytes(crop_120x80, normalize=True)
+            self.assertTrue(fb_crop["normalized"])
+            self.assertEqual((fb_crop["width"], fb_crop["height"]), (280, 280))
+            self.assertEqual((fb_crop["pad_left"], fb_crop["pad_top"]), (80, 100))
+
+            # Out-of-range JPEG fails closed cleanly when PIL is absent
+            with self.assertRaises(core.Invalid):
+                core.prepare_image_bytes(jpeg_1080p, normalize=True)
+
+        # Verify pure-Python RGBA flattening matches (240, 240, 240)
+        with Image.open(io.BytesIO(base64.b64decode(fb_rgba["data_base64"]))) as fb_out:
+            self.assertEqual(fb_out.getpixel((10, 10)), (240, 240, 240))
 
 
 if __name__ == "__main__":
