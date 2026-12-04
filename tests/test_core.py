@@ -2041,5 +2041,360 @@ class Stage4CCarbonPass1Tests(unittest.TestCase):
             core.decide(self.e, len, long_context=True)
 
 
+class Stage4CCarbonPass2Tests(unittest.TestCase):
+    def setUp(self):
+        self.e = materialize(fixture_cases()[0])
+
+    # M1: Strict PNG IHDR invariants, duplicate IHDR rejection, fail-closed _check_png_idat_bounds, comp=1/interlace=2 bombs
+    def test_m1_png_ihdr_invariants_duplicate_ihdr_and_bomb_bypasses(self):
+        bomb_zlib = zlib.compress(b"\x00" * 50_000_000, level=9)
+        # Exact Pass 2 PoCs: comp=1 and interlace=2 50 MB zlib bombs on both 800x600 and 1920x1080
+        for label, comp, interlace in (("comp_1", 1, 0), ("interlace_2", 0, 2), ("filt_1", 0, 0)):
+            filt = 1 if label == "filt_1" else 0
+            ihdr_800 = struct.pack(">IIBBBBB", 800, 600, 8, 2, comp, filt, interlace)
+            ihdr_1080 = struct.pack(">IIBBBBB", 1920, 1080, 8, 2, comp, filt, interlace)
+            png_800 = (
+                b"\x89PNG\r\n\x1a\n"
+                + core._png_chunk(b"IHDR", ihdr_800)
+                + core._png_chunk(b"IDAT", bomb_zlib)
+                + core._png_chunk(b"IEND", b"")
+            )
+            png_1080 = (
+                b"\x89PNG\r\n\x1a\n"
+                + core._png_chunk(b"IHDR", ihdr_1080)
+                + core._png_chunk(b"IDAT", bomb_zlib)
+                + core._png_chunk(b"IEND", b"")
+            )
+            with self.subTest(poc=label):
+                for fn in (
+                    lambda p=png_800: core.inspect_image_bytes(p),
+                    lambda p=png_800: core.prepare_image_bytes(p, normalize=False),
+                    lambda p=png_800: core.prepare_image_bytes(p, normalize=True),
+                    lambda p=png_1080: core.prepare_image_bytes(p, normalize=True),
+                    lambda p=png_800: core.validate_image_asset(
+                        {"format": "png", "data_base64": base64.b64encode(p).decode("ascii")}
+                    ),
+                    lambda p=png_800: core._check_png_idat_bounds(p),
+                    lambda p=png_1080: core._check_png_idat_bounds(p),
+                ):
+                    with self.assertRaises(core.Invalid) as ctx:
+                        fn()
+                    self.assertEqual(str(ctx.exception), "Invalid PNG header")
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    p800 = Path(tmp) / "bomb800.png"
+                    p1080 = Path(tmp) / "bomb1080.png"
+                    p800.write_bytes(png_800)
+                    p1080.write_bytes(png_1080)
+                    for path_obj, norm in ((p800, False), (p800, True), (p1080, True)):
+                        with self.assertRaises(core.Invalid) as ctx:
+                            core.load_image_entry(path_obj, normalize=norm)
+                        self.assertEqual(str(ctx.exception), "Invalid PNG header")
+
+        # Malformed IHDR lengths, truncated headers, invalid (color_type, bit_depth) pairs, and non-PNG bytes fail closed
+        valid_ihdr = struct.pack(">IIBBBBB", 400, 300, 8, 2, 0, 0, 0)
+        bad_headers = [
+            ("len_24", b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + valid_ihdr[:8]),
+            ("len_29_no_crc", b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + valid_ihdr),
+            ("ihdr_len_8", b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 8) + b"IHDR" + valid_ihdr + b"\x00\x00\x00\x00"),
+            ("ihdr_len_14", b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 14) + b"IHDR" + valid_ihdr + b"\x00\x00\x00\x00\x00"),
+            ("ct2_bd1", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 1, 2, 0, 0, 0))),
+            ("ct2_bd4", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 4, 2, 0, 0, 0))),
+            ("ct3_bd16", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 16, 3, 0, 0, 0))),
+            ("ct4_bd4", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 4, 4, 0, 0, 0))),
+            ("ct6_bd4", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 4, 6, 0, 0, 0))),
+            ("ct1_bd8", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 8, 1, 0, 0, 0))),
+            ("ct2_bd99", b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, 99, 2, 0, 0, 0))),
+        ]
+        for label, bad_png in bad_headers:
+            with self.subTest(bad_ihdr=label):
+                with self.assertRaises(core.Invalid) as ctx1:
+                    core.parse_image_header(bad_png)
+                self.assertEqual(str(ctx1.exception), "Invalid PNG header")
+                with self.assertRaises(core.Invalid) as ctx2:
+                    core._check_png_idat_bounds(bad_png)
+                self.assertEqual(str(ctx2.exception), "Invalid PNG header")
+
+        with self.assertRaises(core.Invalid) as ctx_non_png:
+            core._check_png_idat_bounds(b"\xff\xd8\xff\xd9")
+        self.assertEqual(str(ctx_non_png.exception), "Invalid PNG header")
+
+        # Duplicate IHDR chunks rejected (both complete and truncated)
+        dup_ihdr = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", valid_ihdr)
+            + core._png_chunk(b"IHDR", valid_ihdr)
+            + core._png_chunk(b"IEND", b"")
+        )
+        trunc_dup_ihdr = (
+            b"\x89PNG\r\n\x1a\n"
+            + core._png_chunk(b"IHDR", valid_ihdr)
+            + struct.pack(">I", 9999)
+            + b"IHDR"
+            + b"\x00\x00"
+        )
+        for bad_dup in (dup_ihdr, trunc_dup_ihdr):
+            with self.assertRaises(core.Invalid) as ctx:
+                core.parse_image_header(bad_dup)
+            self.assertEqual(str(ctx.exception), "Invalid PNG header")
+            with self.assertRaises(core.Invalid) as ctx:
+                core._check_png_idat_bounds(bad_dup)
+            self.assertEqual(str(ctx.exception), "Invalid PNG header")
+
+        # Valid (color_type, bit_depth) combinations and Adam7 interlace=1 continue to pass
+        for ct, bd in ((0, 1), (0, 16), (2, 8), (2, 16), (3, 4), (4, 8), (6, 16)):
+            ok_png = b"\x89PNG\r\n\x1a\n" + core._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 400, 300, bd, ct, 0, 0, 1)) + core._png_chunk(b"IEND", b"")
+            self.assertEqual(core.inspect_image_bytes(ok_png), ("png", 400, 300))
+
+    # M2: JSON float overflow (1e500), deterministic JSON depth guard, validate_image_asset unknown keys + width/height
+    def test_m2_json_float_overflow_depth_and_image_asset_unknown_keys(self):
+        # 1. 1e500 / -1e500 / 1e309 rejected in models --execute and decide --execute without unhandled ValueError
+        for raw_body in (
+            b'{"models": [{"max": 1e500}]}',
+            b'{"models": [{"max": -1e500}]}',
+            b'{"models": [{"max": 1e309}]}',
+        ):
+            with self.subTest(body=raw_body):
+                with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                    os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+                ):
+                    opener.return_value.open.return_value.__enter__.return_value.read.return_value = raw_body
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(["models", "--execute"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(buf.getvalue()), {"ok": False, "error": "provider_invalid_json"})
+
+                with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+                    os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+                ):
+                    opener.return_value.open.return_value.__enter__.return_value.read.return_value = raw_body
+                    rec = core.decide(self.e, provider.call)
+                self.assertEqual(rec["status"], "operator_fallback")
+                self.assertEqual(rec["reason"], "provider_invalid_json")
+
+        # 2. 1e500, deep nesting (65 levels), and escaped-quote strings in cli.read()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, payload_bytes in (
+                ("overflow_pos.json", b'{"x": 1e500}'),
+                ("overflow_neg.json", b'{"x": -1e500}'),
+                ("depth_65.json", b"[" * 65 + b"]" * 65),
+                ("unclosed_escapes.json", b'{"a": "' + b'\\"' * 5000),
+            ):
+                p = root / name
+                p.write_bytes(payload_bytes)
+                with self.subTest(file=name):
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(["readiness", "--input", str(p)])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(json.loads(buf.getvalue()), {"ok": False, "error": "Input file is not valid JSON"})
+
+            # Brackets inside string values (including escaped quotes) must NOT trigger depth rejection
+            env_brackets = copy.deepcopy(self.e)
+            env_brackets["evidence"]["text"] = 'quoted \\"' + "[" * 200 + ']' * 200 + '\\" ok'
+            ok_file = root / "brackets_in_str.json"
+            ok_file.write_text(json.dumps(env_brackets), encoding="utf-8")
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = main(["readiness", "--input", str(ok_file)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["input_ready"])
+
+            # 3. Extra keys (1e500, NaN, or arbitrary strings) and bad optional width/height in evidence.images.<label>
+            b64 = base64.b64encode(minimal_png_bytes(800, 600)).decode("ascii")
+            for bad_extra in (
+                {"extra_meta": float("nan")},
+                {"extra_meta": float("inf")},
+                {"extra_meta": "harmless"},
+                {"width": 799},
+                {"width": 800.0},
+                {"width": True},
+                {"width": None},
+                {"height": 601},
+                {"height": "600"},
+                {"height": None},
+            ):
+                with self.subTest(bad_extra=bad_extra):
+                    entry = {"format": "png", "data_base64": b64, **bad_extra}
+                    with self.assertRaises(core.Invalid):
+                        core.validate_image_asset(entry)
+                    env = copy.deepcopy(self.e)
+                    env["evidence"]["kind"] = "optical-image"
+                    env["evidence"]["images"] = {"screen": entry}
+                    with self.assertRaises(core.Invalid):
+                        core.decide(env, lambda _p: self.fail("provider must not be called"))
+
+            # CLI decide --execute with 1e500 in evidence.images.screen.extra_meta fails BEFORE transport
+            raw_env_str = json.dumps(
+                dict(
+                    self.e,
+                    evidence=dict(
+                        self.e["evidence"],
+                        kind="optical-image",
+                        images={"screen": {"format": "png", "data_base64": b64, "extra_meta": "__INF__"}},
+                    ),
+                )
+            ).replace('"__INF__"', "1e500")
+            env_1e500 = root / "env_1e500.json"
+            env_1e500.write_text(raw_env_str, encoding="utf-8")
+            with patch("legends_jev.cli.call", side_effect=AssertionError("paid call must not run")):
+                for cmd in (["readiness", "--input", str(env_1e500)], ["decide", "--input", str(env_1e500), "--execute"]):
+                    buf = io.StringIO()
+                    with patch("sys.stdout", buf):
+                        rc = main(cmd)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+            # Valid matching width/height pass cleanly
+            _, w, h, _ = core.validate_image_asset({"format": "png", "data_base64": b64, "width": 800, "height": 600})
+            self.assertEqual((w, h), (800, 600))
+
+    # L1: Empty/whitespace --api-key-file and --output fail closed with explicit is not None precedence
+    def test_l1_empty_whitespace_api_key_file_and_output_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / "evidence.json"
+            env_file.write_text(json.dumps(self.e), encoding="utf-8")
+            key_file = root / "valid.key"
+            key_file.write_text("ts-valid-key\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"TYPESAFE_API_KEY": "ambient-env-secret"}, clear=True):
+                # Python API fails closed without env fallback
+                for empty in ("", "   "):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        provider.read_api_key_file(empty)
+                    self.assertEqual(str(ctx.exception), "api_key_file_missing")
+                    with self.assertRaises(RuntimeError) as ctx2:
+                        provider.resolve_api_key(empty)
+                    self.assertEqual(str(ctx2.exception), "api_key_file_missing")
+                    self.assertFalse(provider.credential_present(empty))
+
+                # CLI subcommand and top-level --api-key-file "" / "   " fail closed before network calls
+                with patch("legends_jev.cli.call", side_effect=AssertionError("network must not be called")):
+                    for argv in (
+                        ["doctor", "--api-key-file", ""],
+                        ["doctor", "--api-key-file", "   "],
+                        ["--api-key-file", "", "doctor"],
+                        ["--api-key-file", str(key_file), "doctor", "--api-key-file", ""],
+                        ["decide", "--input", str(env_file), "--api-key-file", "", "--execute"],
+                        ["models", "--api-key-file", "", "--execute"],
+                    ):
+                        with self.subTest(argv=argv):
+                            buf = io.StringIO()
+                            with patch("sys.stdout", buf):
+                                rc = main(argv)
+                            self.assertEqual(rc, 1)
+                            self.assertEqual(json.loads(buf.getvalue()), {"ok": False, "error": "api_key_file_missing"})
+
+            # CLI --output "" and --output "   " fail closed before network calls
+            with patch("legends_jev.cli.call", side_effect=AssertionError("paid call must not run")):
+                for argv in (
+                    ["readiness", "--input", str(env_file), "--output", ""],
+                    ["readiness", "--input", str(env_file), "--output", "   "],
+                    ["decide", "--input", str(env_file), "--execute", "--output", ""],
+                    ["models", "--execute", "--output", ""],
+                    ["benchmark", "--execute", "--output", ""],
+                ):
+                    with self.subTest(output_argv=argv):
+                        buf = io.StringIO()
+                        with patch("sys.stdout", buf):
+                            rc = main(argv)
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(json.loads(buf.getvalue()), {"ok": False, "error": "Invalid output path"})
+
+    # L2: Unbounded usage token counts (> 1_000_000_000, including 310-digit ints) rejected cleanly without OverflowError
+    def test_l2_unbounded_usage_tokens_rejected_without_overflow(self):
+        huge_int = 10**309  # 310-digit integer that overflows float conversion
+        images = {"main": signage_image()}
+        for bad_usage in (
+            {"input_tokens": huge_int, "output_tokens": 0},
+            {"input_tokens": 0, "output_tokens": huge_int},
+            {"input_tokens": 1_000_000_001, "output_tokens": 0},
+            {"input_tokens": 0, "output_tokens": 1_000_000_001},
+        ):
+            with self.subTest(usage_digits=(len(str(bad_usage["input_tokens"])), len(str(bad_usage["output_tokens"])))):
+                def bad_decide_transport(p, u=bad_usage):
+                    r = response(p)
+                    r["usage"] = u
+                    return r
+
+                rec_decide = core.decide(self.e, bad_decide_transport)
+                self.assertEqual(rec_decide["status"], "operator_fallback")
+                self.assertEqual(rec_decide["reason"], "Invalid usage")
+
+                def bad_signage_transport(p, u=bad_usage):
+                    r = signage_response(p)
+                    r["usage"] = u
+                    return r
+
+                rec_sig = core.inspect_signage("DeSano Pizzeria Napoletana", ["Pizzeria Napoletana"], images, bad_signage_transport)
+                self.assertEqual(rec_sig["status"], "operator_fallback")
+                self.assertEqual(rec_sig["reason"], "Invalid usage")
+
+                def bad_ocr_transport(p, u=bad_usage):
+                    return {
+                        "model": core.MODEL,
+                        "answers": {
+                            "goal_supported": {"type": "noul", "noul": 0.95},
+                            "readability": {
+                                "type": "score",
+                                "score": 1.9,
+                                "confidence": 0.95,
+                                "legend": {str(i): v for i, v in enumerate(p["questions"]["readability"]["criteria"])},
+                                "probabilities": {"0": 0.0, "1": 0.1, "2": 0.9},
+                            },
+                            "locate_0_visible": {"type": "noul", "noul": 0.9},
+                            "locate_0_box": {
+                                "type": "box",
+                                "box": {"top": 0.1, "bottom": 0.4, "left": 0.1, "right": 0.4},
+                                "confidence": 0.9,
+                            },
+                        },
+                        "usage": u,
+                    }
+
+                rec_ocr = core.inspect_ocr("Find logo", images, bad_ocr_transport)
+                self.assertEqual(rec_ocr["status"], "operator_fallback")
+                self.assertEqual(rec_ocr["reason"], "Invalid usage")
+
+        # Exact upper bound (1_000_000_000) still succeeds
+        def max_valid_transport(p):
+            r = response(p)
+            r["usage"] = {"input_tokens": 1_000_000_000, "output_tokens": 1_000_000_000}
+            return r
+
+        ok = core.decide(self.e, max_valid_transport)
+        self.assertEqual(ok["status"], "suggestion")
+        self.assertEqual(ok["usage"], {"input_tokens": 1_000_000_000, "output_tokens": 1_000_000_000})
+
+    # L3: benchmark(execute=True) aborts batch immediately on response_too_large and Inverted errors
+    def test_l3_benchmark_execute_aborts_on_response_too_large_and_inverted(self):
+        from legends_jev.cli import benchmark
+
+        with patch.object(provider.urllib.request, "build_opener") as opener, patch.dict(
+            os.environ, {"TYPESAFE_API_KEY": "test-secret"}, clear=True
+        ):
+            opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"x" * 1_000_001
+            bench = benchmark(execute=True, transport=provider.call)
+            self.assertEqual(opener.return_value.open.call_count, 1)
+        self.assertFalse(bench["completed"])
+        self.assertEqual(len(bench["results"]), 1)
+        self.assertEqual(bench["results"][0]["jev"]["reason"], "response_too_large")
+
+        calls = []
+
+        def inverted_transport(_payload):
+            calls.append(1)
+            raise core.Invalid("Inverted box coordinates")
+
+        bench_inv = benchmark(execute=True, transport=inverted_transport)
+        self.assertFalse(bench_inv["completed"])
+        self.assertEqual(len(bench_inv["results"]), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(bench_inv["results"][0]["jev"]["reason"], "Inverted box coordinates")
+
+
 if __name__ == "__main__":
     unittest.main()

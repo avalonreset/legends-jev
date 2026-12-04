@@ -34,6 +34,29 @@ MIN_IMAGE_DIM = 280
 MAX_IMAGE_DIM = 1568
 MAX_IMAGE_DIMENSION = 16384
 MAX_IMAGE_PIXELS = 25_000_000
+MAX_USAGE_TOKENS = 1_000_000_000
+MAX_JSON_DEPTH = 64
+_JSON_DEPTH_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?$)|([\[\]{}])', re.DOTALL)
+_PNG_VALID_BIT_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_ALLOWED_IMAGE_ASSET_KEYS = frozenset({
+    "format",
+    "data_base64",
+    "width",
+    "height",
+    "original_width",
+    "original_height",
+    "scale",
+    "pad_left",
+    "pad_top",
+    "normalized",
+})
 ROUTES = {"shell", "chrome", "direct", "operator"}
 _MACOS_SYSTEM_SYMLINKS = {
     Path("/var"),
@@ -134,6 +157,29 @@ def _reject_nonfinite(_):
     raise ValueError("non_finite_json")
 
 
+def _parse_finite_float(raw_num):
+    value = float(raw_num)
+    if not math.isfinite(value):
+        raise ValueError("non_finite_json")
+    return value
+
+
+def _check_json_depth(raw, max_depth=MAX_JSON_DEPTH):
+    if isinstance(raw, (bytes, bytearray)):
+        text_data = raw.decode(json.detect_encoding(raw))
+    else:
+        text_data = raw
+    depth = 0
+    for match in _JSON_DEPTH_TOKEN_RE.finditer(text_data):
+        tok = match.group(1)
+        if tok in ("[", "{"):
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("json_depth_exceeded")
+        elif tok in ("]", "}") and depth > 0:
+            depth -= 1
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -176,28 +222,52 @@ def _invoke_transport(transport, payload, *, long_context=False):
     return transport(payload)
 
 
+def _parse_png_ihdr(data):
+    require(
+        len(data) >= 33
+        and data.startswith(b"\x89PNG\r\n\x1a\n")
+        and struct.unpack(">I", data[8:12])[0] == 13
+        and data[12:16] == b"IHDR",
+        "Invalid PNG header",
+    )
+    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data[16:29])
+    allowed_depths = _PNG_VALID_BIT_DEPTHS.get(color_type)
+    require(
+        allowed_depths is not None
+        and bit_depth in allowed_depths
+        and comp == 0
+        and filt == 0
+        and interlace in (0, 1),
+        "Invalid PNG header",
+    )
+    require(width > 0 and height > 0, "Invalid PNG dimensions")
+    require(
+        width <= MAX_IMAGE_DIMENSION and height <= MAX_IMAGE_DIMENSION and width * height <= MAX_IMAGE_PIXELS,
+        "Image dimensions exceed maximum safety bounds",
+    )
+    return width, height, bit_depth, color_type, interlace
+
+
 def parse_image_header(raw, max_bytes=MAX_IMAGE_BYTES):
     """Parse PNG or JPEG header and return (format, width, height) without enforcing 280..1568 bounds."""
     require(isinstance(raw, (bytes, bytearray)) and 0 < len(raw) <= max_bytes, f"Image must be 1B to {max_bytes // 1_000_000}MB")
     data = bytes(raw)
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        require(len(data) >= 24 and data[12:16] == b"IHDR", "Invalid PNG header")
+        width, height, _, _, _ = _parse_png_ihdr(data)
+        seen_ihdr = False
         pos = 8
         while pos + 8 <= len(data):
             length = struct.unpack(">I", data[pos:pos + 4])[0]
             ctype = data[pos + 4:pos + 8]
+            if ctype == b"IHDR":
+                require(not seen_ihdr and pos == 8, "Invalid PNG header")
+                seen_ihdr = True
             require(ctype != b"acTL", "Animated PNG is not supported")
             if ctype == b"IEND":
                 break
             if pos + 12 + length > len(data):
                 break
             pos += 12 + length
-        width, height = struct.unpack(">II", data[16:24])
-        require(width > 0 and height > 0, "Invalid PNG dimensions")
-        require(
-            width <= MAX_IMAGE_DIMENSION and height <= MAX_IMAGE_DIMENSION and width * height <= MAX_IMAGE_PIXELS,
-            "Image dimensions exceed maximum safety bounds",
-        )
         fmt = "png"
     elif data.startswith(b"\xff\xd8"):
         i = 2
@@ -407,20 +477,8 @@ def _check_png_idat_bounds(data):
     """Reject PNGs whose IDAT zlib stream expands beyond declared IHDR dimensions (CWE-409)."""
     if not isinstance(data, (bytes, bytearray)):
         data = bytes(data)
-    if len(data) < 29 or not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
-        return
-    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data[16:29])
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
-    if (
-        width <= 0
-        or height <= 0
-        or channels is None
-        or bit_depth not in (1, 2, 4, 8, 16)
-        or comp != 0
-        or filt != 0
-        or interlace not in (0, 1)
-    ):
-        return
+    width, height, bit_depth, color_type, interlace = _parse_png_ihdr(data)
+    channels = _PNG_CHANNELS[color_type]
     if interlace == 0:
         expected = height * (1 + (width * channels * bit_depth + 7) // 8)
     else:
@@ -432,6 +490,7 @@ def _check_png_idat_bounds(data):
                 expected += ph * (1 + (pw * channels * bit_depth + 7) // 8)
     decomp = zlib.decompressobj()
     saw_idat = False
+    seen_ihdr = False
     total_out = 0
     pos = 8
     try:
@@ -439,6 +498,9 @@ def _check_png_idat_bounds(data):
             while pos + 8 <= len(data):
                 length = struct.unpack(">I", data[pos:pos + 4])[0]
                 ctype = data[pos + 4:pos + 8]
+                if ctype == b"IHDR":
+                    require(not seen_ihdr and pos == 8, "Invalid PNG header")
+                    seen_ihdr = True
                 if pos + 12 + length > len(data):
                     if ctype == b"IDAT" and pos + 8 < len(data):
                         saw_idat = True
@@ -635,6 +697,7 @@ def pixel_box(box, image_meta=None):
 
 def validate_image_asset(entry):
     require(isinstance(entry, dict), "Image asset must be an object")
+    require(set(entry) <= _ALLOWED_IMAGE_ASSET_KEYS, "Unexpected image asset fields")
     fmt = entry.get("format")
     b64 = entry.get("data_base64")
     require(fmt in ("jpg", "jpeg", "png") and isinstance(b64, str) and len(b64) > 0, "Invalid image asset fields")
@@ -646,6 +709,10 @@ def validate_image_asset(entry):
     detected_fmt, width, height = inspect_image_bytes(raw)
     norm_fmt = "jpg" if fmt == "jpeg" else fmt
     require(detected_fmt == norm_fmt, "Image format does not match file header")
+    if "width" in entry:
+        require(type(entry["width"]) is int and entry["width"] == width, "Invalid image width")
+    if "height" in entry:
+        require(type(entry["height"]) is int and entry["height"] == height, "Invalid image height")
 
     raw_orig_w = entry.get("original_width")
     if raw_orig_w is None:
@@ -876,7 +943,14 @@ def validate_response(raw, payload):
             require(answer.get("legend") == {str(i): v for i, v in enumerate(levels)}, "Invalid score legend")
             require(abs(answer["score"] - sum(int(k) * v for k, v in probs.items())) < .05, "Inconsistent score")
     usage = raw.get("usage")
-    require(isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "output_tokens")), "Invalid usage")
+    require(
+        isinstance(usage, dict)
+        and all(
+            type(usage.get(k)) is int and 0 <= usage[k] <= MAX_USAGE_TOKENS
+            for k in ("input_tokens", "output_tokens")
+        ),
+        "Invalid usage",
+    )
     fields = {
         "choice": ("type", "choice", "confidence", "probabilities"),
         "score": ("type", "score", "confidence", "probabilities", "legend"),

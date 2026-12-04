@@ -6,7 +6,16 @@ from pathlib import Path
 import re
 import urllib.error
 import urllib.request
-from .core import IMAGES_HEADER, LONG_CONTEXT_HEADER, Invalid, _reject_nonfinite, encoded, refuse_symlink_tree
+from .core import (
+    IMAGES_HEADER,
+    LONG_CONTEXT_HEADER,
+    Invalid,
+    _check_json_depth,
+    _parse_finite_float,
+    _reject_nonfinite,
+    encoded,
+    refuse_symlink_tree,
+)
 
 API = "https://api.typesafe.ai/v1/"
 _API_KEY_RE = re.compile(r"^[\x21-\x7e]{1,512}$")
@@ -18,6 +27,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def read_api_key_file(path):
+    raw_path = os.fspath(path)
+    if isinstance(raw_path, bytes):
+        if not raw_path.strip():
+            raise RuntimeError("api_key_file_missing")
+    elif not isinstance(raw_path, str) or not raw_path.strip():
+        raise RuntimeError("api_key_file_missing")
     target = refuse_symlink_tree(path, RuntimeError, "api_key_file_symlink_refused")
     if not target.is_file():
         raise RuntimeError("api_key_file_missing")
@@ -92,7 +107,8 @@ def call(payload=None, *, api_key_file=None, long_context=False):
             body = response.read(1000001)
         if len(body) > 1000000:
             raise RuntimeError("response_too_large")
-        return json.loads(body, parse_constant=_reject_nonfinite)
+        _check_json_depth(body)
+        return json.loads(body, parse_constant=_reject_nonfinite, parse_float=_parse_finite_float)
     except urllib.error.HTTPError as exc:
         raise RuntimeError("provider_http_" + str(exc.code)) from None
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):

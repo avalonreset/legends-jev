@@ -12,7 +12,9 @@ from .core import (
     LONG_CONTEXT_WARNING,
     MODEL,
     Invalid,
+    _check_json_depth,
     _is_symlink_or_junction,
+    _parse_finite_float,
     _reject_nonfinite,
     decide,
     direct,
@@ -36,7 +38,8 @@ def read(path):
     if len(raw) > 16000:
         raise Invalid("Input file exceeds 16KB")
     try:
-        return json.loads(raw, parse_constant=_reject_nonfinite)
+        _check_json_depth(raw)
+        return json.loads(raw, parse_constant=_reject_nonfinite, parse_float=_parse_finite_float)
     except (ValueError, UnicodeError, RecursionError):
         raise Invalid("Input file is not valid JSON") from None
 
@@ -120,7 +123,9 @@ def benchmark(execute=False, *, transport=call):
         if execute:
             row["jev"] = decide(envelope, transport)
         rows.append(row)
-        if execute and row["jev"]["reason"].startswith(("provider_", "credential_", "api_key_", "Unexpected", "Invalid", "Response", "Inconsistent")):
+        if execute and row["jev"]["reason"].startswith(
+            ("provider_", "credential_", "api_key_", "response_", "Unexpected", "Invalid", "Response", "Inconsistent", "Inverted")
+        ):
             break
     summary = {}
     for route in ("direct", "jev") if execute else ("direct",):
@@ -209,7 +214,9 @@ def main(argv=None):
         p.add_argument("--overwrite", action="store_true", help="Overwrite existing --output file if present")
     args = parser.parse_args(argv)
     try:
-        api_key_file = getattr(args, "api_key_file", None) or getattr(args, "top_api_key_file", None)
+        sub_key = getattr(args, "api_key_file", None)
+        top_key = getattr(args, "top_api_key_file", None)
+        api_key_file = sub_key if sub_key is not None else top_key
         if api_key_file is not None:
             read_api_key_file(api_key_file)
             def transport(payload=None, *, long_context=False):
@@ -219,8 +226,11 @@ def main(argv=None):
         else:
             transport = call
         overwrite = bool(getattr(args, "overwrite", False))
-        if getattr(args, "output", None):
-            out_path = refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
+        output_arg = getattr(args, "output", None)
+        if output_arg is not None:
+            if not output_arg.strip():
+                raise Invalid("Invalid output path")
+            out_path = refuse_symlink_tree(output_arg, Invalid, "Output path cannot be a symlink")
             if out_path.is_dir():
                 raise Invalid("Output path cannot be a directory")
             if not out_path.parent.is_dir():
@@ -320,8 +330,8 @@ def main(argv=None):
                     result["context_limit_tokens"] = LONG_CONTEXT_TOKENS
                     result["long_context_warning"] = LONG_CONTEXT_WARNING
         serialized = json.dumps(result, indent=2, allow_nan=False)
-        if getattr(args, "output", None):
-            out_target = refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
+        if output_arg is not None:
+            out_target = refuse_symlink_tree(output_arg, Invalid, "Output path cannot be a symlink")
             if out_target.is_dir():
                 raise Invalid("Output path cannot be a directory")
             if not out_target.parent.is_dir():
@@ -341,7 +351,7 @@ def main(argv=None):
                         tmp_path = Path(stream.name)
                         stream.write(serialized + "\n")
                         stream.flush()
-                    refuse_symlink_tree(args.output, Invalid, "Output path cannot be a symlink")
+                    refuse_symlink_tree(output_arg, Invalid, "Output path cannot be a symlink")
                     if _is_symlink_or_junction(out_target):
                         raise Invalid("Output path cannot be a symlink")
                     os.replace(tmp_path, out_target)
@@ -355,7 +365,7 @@ def main(argv=None):
             else:
                 with out_target.open("x", encoding="utf-8", newline="\n") as stream:
                     stream.write(serialized + "\n")
-            print(json.dumps({"receipt": str(args.output), "written": True}))
+            print(json.dumps({"receipt": str(output_arg), "written": True}))
         else:
             print(serialized)
         return 0
