@@ -651,19 +651,26 @@ def pixel_box(box, image_meta=None):
     """Convert normalized 0..1 box coordinates to pixel coordinates in the original image."""
     if not isinstance(box, dict):
         return None
+    if any(type(box.get(k)) not in (int, float) for k in ("left", "top", "right", "bottom")):
+        return None
     meta = image_meta if isinstance(image_meta, dict) else {}
-    canvas_w = float(meta.get("width") or 1000)
-    canvas_h = float(meta.get("height") or 1000)
-    orig_w = max(1, int(meta.get("original_width") or canvas_w))
-    orig_h = max(1, int(meta.get("original_height") or canvas_h))
+
+    def _meta_num(key, default):
+        value = meta.get(key)
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else default
+
+    canvas_w = _meta_num("width", 1000.0) or 1000.0
+    canvas_h = _meta_num("height", 1000.0) or 1000.0
+    orig_w = max(1, int(_meta_num("original_width", canvas_w) or canvas_w))
+    orig_h = max(1, int(_meta_num("original_height", canvas_h) or canvas_h))
     raw_scale = meta.get("scale")
     scale = (
         float(raw_scale)
         if type(raw_scale) in (int, float) and math.isfinite(raw_scale) and raw_scale > 0
         else 1.0
     )
-    pad_left = float(meta.get("pad_left") or 0.0)
-    pad_top = float(meta.get("pad_top") or 0.0)
+    pad_left = _meta_num("pad_left", 0.0)
+    pad_top = _meta_num("pad_top", 0.0)
 
     def to_orig_x(norm_x):
         px = (float(norm_x) * canvas_w - pad_left) / scale

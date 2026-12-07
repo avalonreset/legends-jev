@@ -274,7 +274,10 @@ class CoreTests(unittest.TestCase):
         self.assertEqual((px_crop["center_x"], px_crop["center_y"]), (80, 40))
 
         # 3. Oversized 1920x1080 JPEG normalizes natively via Pillow without spawning any subprocess
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed; JPEG normalization needs Pillow>=10.0.0,<14")
         jbuf = io.BytesIO()
         Image.new("RGB", (1920, 1080), (60, 120, 180)).save(jbuf, format="JPEG", quality=85)
         entry_jpeg = core.prepare_image_bytes(jbuf.getvalue(), normalize=True)
@@ -445,7 +448,10 @@ class CoreTests(unittest.TestCase):
             core.prepare_image_bytes(bomb_png, normalize=True)
 
         # 3. Pillow DecompressionBombError / OSError caught as Invalid
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed; bomb-warning path needs Pillow>=10.0.0,<14")
         with patch.object(Image, "open", side_effect=Image.DecompressionBombError("bomb")):
             with self.assertRaises(core.Invalid):
                 core._normalize_image_raw(b"\xff\xd8\xff\xd9", "jpg", 1920, 1080, core.compute_normalization_plan(1920, 1080))
@@ -1507,7 +1513,10 @@ class Stage4HardeningTests(unittest.TestCase):
                 os.chdir(orig_cwd)
 
     def test_png_normalization_prefers_pillow_and_retains_pure_python_fallback(self):
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed; Pillow-preference path needs Pillow>=10.0.0,<14")
 
         # Build 1920x1080 RGB PNG, 1920x1080 RGBA PNG (with transparent corner + opaque patch), and 120x80 crop
         rgb_1080p = valid_rgb_png_bytes(1920, 1080, color=(45, 95, 165))
@@ -1852,6 +1861,24 @@ class Stage4CCarbonPass1Tests(unittest.TestCase):
             {"left": 0, "top": 0, "right": 1, "bottom": 1, "width": 1, "height": 1, "center_x": 0, "center_y": 0},
         )
 
+    def test_pixel_box_malformed_inputs_return_none(self):
+        meta = {"width": 800, "height": 600}
+        for bad in (None, "x", [], {}, {"left": 0.1}, {"left": 0.1, "top": 0.1, "right": 0.9},
+                    {"left": "0.1", "top": 0.1, "right": 0.9, "bottom": 0.9},
+                    {"left": True, "top": 0.1, "right": 0.9, "bottom": 0.9},
+                    {"left": None, "top": 0.1, "right": 0.9, "bottom": 0.9},
+                    {"left": [0.1], "top": 0.1, "right": 0.9, "bottom": 0.9}):
+            with self.subTest(box=bad):
+                self.assertIsNone(core.pixel_box(bad, meta))
+        good = {"left": 0.25, "top": 0.25, "right": 0.75, "bottom": 0.75}
+        # Junk metadata falls back to defaults instead of raising
+        junk_meta = {"width": "wide", "height": [], "original_width": None, "pad_left": "x", "pad_top": {}}
+        self.assertEqual(core.pixel_box(good, junk_meta), core.pixel_box(good, None))
+        self.assertEqual(
+            core.pixel_box(good, meta),
+            {"left": 200, "top": 150, "right": 600, "bottom": 450, "width": 400, "height": 300, "center_x": 400, "center_y": 300},
+        )
+
     # L2: --output parent dir preflight before --execute + atomic --overwrite with temp cleanup
     def test_l2_output_parent_preflight_and_atomic_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1951,7 +1978,10 @@ class Stage4CCarbonPass1Tests(unittest.TestCase):
     # L5 + N1: Image.MAX_IMAGE_PIXELS restored, DecompressionBombWarning escalated, no BILINEAR DeprecationWarning
     def test_l5_n1_pillow_max_pixels_restore_bomb_warning_and_resampling(self):
         import warnings
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed; MAX_IMAGE_PIXELS path needs Pillow>=10.0.0,<14")
 
         orig_limit = Image.MAX_IMAGE_PIXELS
         sentinel_limit = 12_345_678
