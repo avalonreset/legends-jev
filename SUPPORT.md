@@ -4,7 +4,7 @@
 
 - **Documentation:** Start with [README.md](README.md) and the guides in `docs/`.
 - **Ecosystem Router:** Run `cto-legends handoff legends-jev` and `cto-legends doctor`.
-- **Community:** Join [AI Marketing Hub Pro](https://www.skool.com/ai-marketing-hub-pro/about) for live workflows and architecture discussions.
+- **Private membership:** [private membership](https://cto-legends.com/member-portal) for private modules, live workflows and architecture discussions.
 - **Bug Reports:** Open an issue in [avalonreset/legends-jev](https://github.com/avalonreset/legends-jev/issues) with your OS, Python version, and command output.
 
 ## Scope Boundaries
