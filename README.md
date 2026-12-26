@@ -9,6 +9,8 @@
 [![vision](https://img.shields.io/badge/vision-jev%201.14%20%C2%B7%20ocr%20%C2%B7%20signage%20%C2%B7%20decide-000000?style=flat-square&labelColor=000000&color=ff0000)](legends_jev/core.py)
 [![license](https://img.shields.io/github/license/avalonreset/legends-jev?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
+[![CTO Legends Module](https://img.shields.io/badge/cto--legends-module%20spec%20%26%20handoff-ff0000?style=flat-square&labelColor=000000)](https://cto-legends.com/modules/legends-jev) **Live module spec & agent handoff:** [cto-legends.com/modules/legends-jev](https://cto-legends.com/modules/legends-jev) | **Free AI readiness grader:** [cto-legends.com/grade](https://cto-legends.com/grade)
+
 **Python OCR, original-image screenshot pixel coordinates, Street View storefront signage verification, and confidence-gated UI action advisor CLI (`legends-jev`) for coding agents: normalize 1080p desktops or small crops into `280..1568` px bounds in-process, map returned bounding boxes back to exact native `pixel_box` (`center_x`, `center_y`) coordinates in ~200 ms, audit Google Business Profile titles against real storefront photos for [`legends-geogrid`](https://github.com/avalonreset/legends-geogrid), and keep vision strictly read-only (`actuated: false`).**
 
 ![Agent Handoff](assets/cards/r1/slot-1-agent-handoff.svg)
